@@ -35,7 +35,7 @@ data class CombatStepOutcome(
 class CombatEngine(
     private val analyzer: DynamicScreenAnalyzer,
     private val blockFramesMap: Map<String, Int> = emptyMap(),
-    private val clockMs: () -> Long = { System.currentTimeMillis() },
+    private val clockMs: () -> Long = { System.nanoTime() / 1_000_000L },
     private val random: Random = Random.Default,
 ) {
     companion object {
@@ -89,6 +89,7 @@ class CombatEngine(
     private var timeline: EndAxisTimeline? = null
 
     fun reset(touchBackend: TouchBackend? = null) {
+        analyzer.clear()
         state = CombatState.IDLE
         pauseStartMs = 0L
         characterCount = 0

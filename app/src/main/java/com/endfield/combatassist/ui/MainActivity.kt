@@ -141,9 +141,10 @@ private fun MainRoot(repo: ConfigRepository) {
     var privStatus by remember { mutableStateOf(PrivilegeStatus()) }
     var hasOverlayPerm by remember { mutableStateOf(Settings.canDrawOverlays(context)) }
     var importMessage by remember { mutableStateOf<String?>(null) }
+    var importing by remember { mutableStateOf(false) }
     var crashLog by remember { mutableStateOf(CrashLogger.read(context)) }
     var benchmarkRunning by remember { mutableStateOf(false) }
-    var benchmarkResults by remember { mutableStateOf<List<OnnxDetector.BenchmarkEntry>>(emptyList()) }
+    var benchmarkResults by remember(modelPath) { mutableStateOf<List<OnnxDetector.BenchmarkEntry>>(emptyList()) }
 
     fun refreshPermissions() {
         hasOverlayPerm = Settings.canDrawOverlays(context)
@@ -175,13 +176,15 @@ private fun MainRoot(repo: ConfigRepository) {
     val modelPickerLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocument(),
     ) { uri ->
-        if (uri != null) {
+        if (uri != null && !importing && !benchmarkRunning && !runtime.serviceRunning) {
+            importing = true
             scope.launch {
-                importMessage = "正在解析并导入模型..."
-                val result = withContext(Dispatchers.IO) { ModelImporter.importFromUri(context, uri) }
-                importMessage = result.message
-                if (result.success && result.outputPath != null) {
-                    repo.saveModelPath(result.outputPath)
+                try {
+                    importMessage = "正在导入模型并验证推理输出…"
+                    val result = withContext(Dispatchers.IO) { ModelImporter.importFromUri(context, uri) }
+                    importMessage = result.message
+                } finally {
+                    importing = false
                 }
             }
         }
@@ -285,6 +288,7 @@ private fun MainRoot(repo: ConfigRepository) {
                     config = config,
                     modelPath = modelPath,
                     importMessage = importMessage,
+                    importing = importing,
                     privStatus = privStatus,
                     hasOverlayPerm = hasOverlayPerm,
                     runtime = runtime,
@@ -447,6 +451,7 @@ private fun DashboardTab(
     config: CombatConfig,
     modelPath: String?,
     importMessage: String?,
+    importing: Boolean,
     privStatus: PrivilegeStatus,
     hasOverlayPerm: Boolean,
     runtime: AssistRuntimeState,
@@ -519,9 +524,19 @@ private fun DashboardTab(
                 )
             }
 
+            if (runtime.serviceRunning) {
+                Text(
+                    text = "触控 ${runtime.backendName} · 取帧至决策 P95 " +
+                        if (runtime.frameP95Ms > 0f) "${"%.1f".format(runtime.frameP95Ms)} ms" else "采样中",
+                    color = UiColors.TextSecondary,
+                    fontSize = 12.sp,
+                )
+            }
+
             if (!runtime.serviceRunning) {
                 Button(
                     onClick = onStartAssist,
+                    enabled = !importing && !benchmarkRunning,
                     shape = ControlShape,
                     colors = ButtonDefaults.buttonColors(
                         containerColor = UiColors.Accent,
@@ -661,6 +676,7 @@ private fun DashboardTab(
 
             OutlinedButton(
                 onClick = onPickModel,
+                enabled = !runtime.serviceRunning && !importing && !benchmarkRunning,
                 shape = ControlShape,
                 border = BorderStroke(1.dp, UiColors.Accent),
                 modifier = Modifier.fillMaxWidth(),
@@ -681,6 +697,7 @@ private fun DashboardTab(
 
             BenchmarkSection(
                 modelOk = modelOk,
+                canBenchmark = !runtime.serviceRunning && !importing,
                 selectedBackend = config.inferenceBackend,
                 benchmarkRunning = benchmarkRunning,
                 benchmarkResults = benchmarkResults,
@@ -986,6 +1003,7 @@ private fun StrategyTab(
 @Composable
 private fun BenchmarkSection(
     modelOk: Boolean,
+    canBenchmark: Boolean,
     selectedBackend: InferenceBackend,
     benchmarkRunning: Boolean,
     benchmarkResults: List<OnnxDetector.BenchmarkEntry>,
@@ -995,7 +1013,7 @@ private fun BenchmarkSection(
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         OutlinedButton(
             onClick = onRunBenchmark,
-            enabled = !benchmarkRunning && modelOk,
+            enabled = !benchmarkRunning && modelOk && canBenchmark,
             shape = ControlShape,
             border = BorderStroke(1.dp, UiColors.BorderStrong),
             modifier = Modifier.fillMaxWidth(),
@@ -1011,6 +1029,11 @@ private fun BenchmarkSection(
             )
         }
         if (benchmarkResults.isNotEmpty()) {
+            Text(
+                text = "合成输入，预热 5 帧后测 30 帧。耗时包含模型推理和输出读取。实战取帧至决策耗时见运行控制。",
+                color = UiColors.TextSecondary,
+                fontSize = 11.sp,
+            )
             val maxFps = benchmarkResults.filter { it.error == null }.maxOfOrNull { it.fps }?.coerceAtLeast(1f) ?: 1f
             Column(
                 modifier = Modifier
@@ -1037,12 +1060,17 @@ private fun BenchmarkSection(
                                     fontFamily = FontFamily.Monospace,
                                 )
                                 Text(
-                                    text = "${"%.1f".format(entry.fps)} FPS (${"%.1f".format(entry.avgMs)}ms)",
+                                    text = "${"%.1f".format(entry.fps)} FPS",
                                     color = barColor,
                                     fontSize = 11.sp,
                                     fontFamily = FontFamily.Monospace,
                                 )
                             }
+                            Text(
+                                text = "平均 ${"%.1f".format(entry.avgMs)} ms · P50 ${"%.1f".format(entry.p50Ms)} ms · P95 ${"%.1f".format(entry.p95Ms)} ms",
+                                color = UiColors.TextSecondary,
+                                fontSize = 11.sp,
+                            )
                             Box(
                                 modifier = Modifier
                                     .fillMaxWidth()

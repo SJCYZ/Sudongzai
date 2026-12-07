@@ -9,12 +9,12 @@ import kotlin.math.hypot
 import kotlin.math.max
 
 /**
- * Resolution-independent frame analyzer over a 30-second sliding detection window.
+ * Resolution-independent frame analyzer over a five-frame voting window and timestamped enemy signals.
  * Resolves skill/operator slots and energy bars via clustering and aspect-ratio-aware
  * nearest-anchor binding against CalibrationProfile.resolvedPointOf.
  */
 class DynamicScreenAnalyzer(
-    private val clockMs: () -> Long = { System.currentTimeMillis() },
+    private val clockMs: () -> Long = { System.nanoTime() / 1_000_000L },
 ) {
     private data class TrackedDetection(
         val box: DetectionBox,
@@ -27,6 +27,10 @@ class DynamicScreenAnalyzer(
     )
 
     private val frames = ArrayDeque<Frame>()
+    private val lastSeenMs = LongArray(DetectionLabel.entries.size) { Long.MIN_VALUE }
+    private var unusedGroundDodgeMs = Long.MIN_VALUE
+    private var unusedEnemyDodgeMs = Long.MIN_VALUE
+    private var unusedCompatDodgeMs = Long.MIN_VALUE
     private var immediateDodgeWaveStartMs = 0L
     private var immediateDodgeLastSeenMs = 0L
     private var lastImmediateWaveDodgedStartMs = -1L
@@ -40,6 +44,7 @@ class DynamicScreenAnalyzer(
     private var accumPowerLastDodgedMs = 0L
 
     companion object {
+        private const val MAX_VOTE_FRAMES = 5
         private const val WINDOW_TTL_MS = 30_000L
         private const val ENERGY_CLUSTER_DX = 0.035f
         private const val ANCHOR_RADIUS_NORM_H = 0.24
@@ -59,13 +64,29 @@ class DynamicScreenAnalyzer(
 
     fun pushFrame(detections: List<DetectionBox>) {
         val now = clockMs()
-        frames.addLast(Frame(now, detections.map { TrackedDetection(it) }))
+        if (frames.size == MAX_VOTE_FRAMES) frames.removeFirst()
+        frames.addLast(Frame(now, detections.map { box ->
+            lastSeenMs[box.label.ordinal] = now
+            when (box.label) {
+                DetectionLabel.ENEMY_ATTACK_GROUND_DODGE -> unusedGroundDodgeMs = now
+                DetectionLabel.ENEMY_DODGE -> {
+                    unusedEnemyDodgeMs = now
+                    if (isAllowedEnemyDodgeBox(box, compatMode = true)) unusedCompatDodgeMs = now
+                }
+                else -> Unit
+            }
+            TrackedDetection(box)
+        }))
         updateChargingEpisodes(detections, now)
         prune(now)
     }
 
     fun clear() {
         frames.clear()
+        lastSeenMs.fill(Long.MIN_VALUE)
+        unusedGroundDodgeMs = Long.MIN_VALUE
+        unusedEnemyDodgeMs = Long.MIN_VALUE
+        unusedCompatDodgeMs = Long.MIN_VALUE
         immediateDodgeWaveStartMs = 0L
         immediateDodgeLastSeenMs = 0L
         lastImmediateWaveDodgedStartMs = -1L
@@ -126,6 +147,14 @@ class DynamicScreenAnalyzer(
     }
 
     fun markLabelUsed(label: DetectionLabel) {
+        when (label) {
+            DetectionLabel.ENEMY_ATTACK_GROUND_DODGE -> unusedGroundDodgeMs = Long.MIN_VALUE
+            DetectionLabel.ENEMY_DODGE -> {
+                unusedEnemyDodgeMs = Long.MIN_VALUE
+                unusedCompatDodgeMs = Long.MIN_VALUE
+            }
+            else -> Unit
+        }
         for (frame in frames) {
             for (det in frame.detections) {
                 if (det.box.label == label) {
@@ -223,18 +252,9 @@ class DynamicScreenAnalyzer(
         if (immediateDodgeWaveStartMs > 0L && lastImmediateWaveDodgedStartMs == immediateDodgeWaveStartMs) {
             return false
         }
-        for (i in (frames.lastIndex - 1) downTo 0) {
-            val frame = frames[i]
-            if (now - frame.timestampMs > windowMs) break
-            val hit = frame.detections.any { det ->
-                !det.used && (
-                    det.box.label == DetectionLabel.ENEMY_ATTACK_GROUND_DODGE ||
-                        (det.box.label == DetectionLabel.ENEMY_DODGE && isAllowedEnemyDodgeBox(det.box, compatMode))
-                    )
-            }
-            if (hit) return true
-        }
-        return false
+        val cutoff = now - windowMs.coerceIn(0L, WINDOW_TTL_MS)
+        return unusedGroundDodgeMs >= cutoff ||
+            (if (compatMode) unusedCompatDodgeMs else unusedEnemyDodgeMs) >= cutoff
     }
 
     fun hasLiveImmediateDodgeOnLatestFrame(compatMode: Boolean): Boolean {
@@ -249,15 +269,8 @@ class DynamicScreenAnalyzer(
         if (immediateDodgeWaveStartMs > 0L) {
             lastImmediateWaveDodgedStartMs = immediateDodgeWaveStartMs
         }
-        for (frame in frames) {
-            for (det in frame.detections) {
-                if (det.box.label == DetectionLabel.ENEMY_DODGE ||
-                    det.box.label == DetectionLabel.ENEMY_ATTACK_GROUND_DODGE
-                ) {
-                    det.used = true
-                }
-            }
-        }
+        markLabelUsed(DetectionLabel.ENEMY_DODGE)
+        markLabelUsed(DetectionLabel.ENEMY_ATTACK_GROUND_DODGE)
     }
 
     fun shouldDodgeGroundCharging(
@@ -573,34 +586,12 @@ class DynamicScreenAnalyzer(
         return if (recent.size > 1) matched * 2 > recent.size else true
     }
 
-    private fun hasLabelInDuration(label: DetectionLabel, durationMs: Long): Boolean {
-        val cutoff = clockMs() - durationMs
-        for (i in frames.indices.reversed()) {
-            val f = frames[i]
-            if (f.timestampMs < cutoff) break
-            if (f.detections.any { it.box.label == label }) return true
-        }
-        return false
-    }
-
-    private fun latestLabelBox(label: DetectionLabel, maxFrames: Int): DetectionBox? {
-        val recent = recentFrames(maxFrames)
-        for (i in recent.indices.reversed()) {
-            val found = recent[i].detections.firstOrNull { it.box.label == label }
-            if (found != null) return found.box
-        }
-        return null
-    }
+    private fun hasLabelInDuration(label: DetectionLabel, durationMs: Long): Boolean =
+        lastSeenMs[label.ordinal] >= clockMs() - durationMs
 
     private fun recentFrames(maxFrames: Int): List<Frame> {
-        if (frames.isEmpty() || maxFrames <= 0) return emptyList()
-        val count = maxFrames.coerceAtMost(frames.size)
-        val start = frames.size - count
-        val out = ArrayList<Frame>(count)
-        for (i in start until frames.size) {
-            out.add(frames[i])
-        }
-        return out
+        val start = (frames.size - maxFrames).coerceAtLeast(0)
+        return frames.subList(start, frames.size)
     }
 
     private fun prune(nowMs: Long) {

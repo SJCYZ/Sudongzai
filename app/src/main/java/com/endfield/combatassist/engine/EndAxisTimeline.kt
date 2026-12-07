@@ -17,7 +17,7 @@ import kotlin.math.roundToInt
  */
 class EndAxisTimeline(
     private val blockFramesMap: Map<String, Int> = emptyMap(),
-    private val clockMs: () -> Long = { System.currentTimeMillis() },
+    private val clockMs: () -> Long = { System.nanoTime() / 1_000_000L },
 ) {
     data class EndAxisAction(
         val type: String, // "ultimate" | "skill"

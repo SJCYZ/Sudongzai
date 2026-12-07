@@ -13,7 +13,7 @@ val touchMixerOutDir = layout.buildDirectory.dir("generated/touchMixerJniLibs")
 android {
     namespace = "com.endfield.combatassist"
     compileSdk = 37
-    ndkVersion = "29.0.13599879"
+    ndkVersion = "29.0.14206865"
 
     defaultConfig {
         applicationId = "com.endfield.combatassist"

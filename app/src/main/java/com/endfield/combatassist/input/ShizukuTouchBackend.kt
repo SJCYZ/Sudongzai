@@ -5,7 +5,9 @@ import android.content.Context
 import android.content.ServiceConnection
 import android.content.pm.PackageManager
 import android.os.IBinder
+import android.os.RemoteException
 import com.endfield.combatassist.BuildConfig
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -13,9 +15,8 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import rikka.shizuku.Shizuku
-import java.util.concurrent.ConcurrentHashMap
 
 class ShizukuTouchBackend(
     private val context: Context,
@@ -25,8 +26,8 @@ class ShizukuTouchBackend(
     override val name: String = "ShizukuInject"
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val tapJobs = ConcurrentHashMap<Int, Job>()
-    private val lastPoints = ConcurrentHashMap<Int, Pair<Float, Float>>()
+    private val tapJobs = mutableMapOf<Int, Job>()
+    private val lastPoints = mutableMapOf<Int, Pair<Float, Float>>()
 
     @Volatile
     private var service: IShizukuInputService? = null
@@ -48,25 +49,34 @@ class ShizukuTouchBackend(
 
             val conn = object : ServiceConnection {
                 override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
-                    val stub = IShizukuInputService.Stub.asInterface(binder)
-                    service = stub
-                    ready.complete(stub)
+                    synchronized(this@ShizukuTouchBackend) {
+                        if (connection !== this) return
+                        val stub = IShizukuInputService.Stub.asInterface(binder) ?: return
+                        service = stub
+                        ready.complete(stub)
+                    }
                 }
 
                 override fun onServiceDisconnected(name: ComponentName?) {
-                    service = null
+                    synchronized(this@ShizukuTouchBackend) {
+                        if (connection === this) service = null
+                    }
                 }
             }
-            serviceArgs = args
-            connection = conn
-            Shizuku.bindUserService(args, conn)
-            withTimeout(5000L) { ready.await() }
+            synchronized(this) {
+                serviceArgs = args
+                connection = conn
+                Shizuku.bindUserService(args, conn)
+            }
+            checkNotNull(withTimeoutOrNull(5000L) { ready.await() }) { "等待 Shizuku 触控服务超时" }
             Unit
         }.onFailure {
             stop()
+            if (it is CancellationException) throw it
         }
     }
 
+    @Synchronized
     override fun tap(slot: Int, nx: Float, ny: Float, durationMs: Int, rotationDeg: Int) {
         tapJobs.remove(slot)?.cancel()
         val (px, py) = toScreenPixels(nx, ny)
@@ -75,10 +85,21 @@ class ShizukuTouchBackend(
         svc.injectTouch(slot, ShizukuInputService.ACTION_DOWN, px, py)
         tapJobs[slot] = scope.launch {
             delay(durationMs.coerceIn(10, 5000).toLong())
-            service?.injectTouch(slot, ShizukuInputService.ACTION_UP, px, py)
+            synchronized(this@ShizukuTouchBackend) {
+                if (service === svc && tapJobs[slot] === coroutineContext[Job]) {
+                    tapJobs.remove(slot)
+                    lastPoints.remove(slot)
+                    try {
+                        svc.injectTouch(slot, ShizukuInputService.ACTION_UP, px, py)
+                    } catch (_: RemoteException) {
+                        service = null
+                    }
+                }
+            }
         }
     }
 
+    @Synchronized
     override fun down(slot: Int, nx: Float, ny: Float, rotationDeg: Int) {
         tapJobs.remove(slot)?.cancel()
         val (px, py) = toScreenPixels(nx, ny)
@@ -86,18 +107,21 @@ class ShizukuTouchBackend(
         service?.injectTouch(slot, ShizukuInputService.ACTION_DOWN, px, py)
     }
 
+    @Synchronized
     override fun move(slot: Int, nx: Float, ny: Float, rotationDeg: Int) {
         val (px, py) = toScreenPixels(nx, ny)
         lastPoints[slot] = px to py
         service?.injectTouch(slot, ShizukuInputService.ACTION_MOVE, px, py)
     }
 
+    @Synchronized
     override fun up(slot: Int) {
         tapJobs.remove(slot)?.cancel()
         val (px, py) = lastPoints.remove(slot) ?: (0f to 0f)
         service?.injectTouch(slot, ShizukuInputService.ACTION_UP, px, py)
     }
 
+    @Synchronized
     override fun releaseAll() {
         tapJobs.values.forEach { it.cancel() }
         tapJobs.clear()
@@ -107,6 +131,7 @@ class ShizukuTouchBackend(
 
     override fun isAlive(): Boolean = service?.asBinder()?.isBinderAlive == true
 
+    @Synchronized
     override fun stop() {
         releaseAll()
         val args = serviceArgs

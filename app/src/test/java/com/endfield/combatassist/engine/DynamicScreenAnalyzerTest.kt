@@ -151,4 +151,42 @@ class DynamicScreenAnalyzerTest {
         analyzer.markGroundChargingDodged()
         assertFalse(analyzer.shouldDodgeGroundCharging())
     }
+
+    @Test
+    fun `long enemy and transient dodge windows survive eviction of detailed frames`() {
+        var now = 1000L
+        val analyzer = DynamicScreenAnalyzer { now }
+        analyzer.pushFrame(listOf(
+            box(DetectionLabel.ENEMY_TARGET, 0.1f, 0.1f),
+            box(DetectionLabel.ENEMY_DODGE, 0.1f, 0.2f),
+        ))
+        repeat(16) {
+            now += 10
+            analyzer.pushFrame(emptyList())
+        }
+        assertEquals(5, analyzer.frameCount())
+        assertTrue(analyzer.hasUnconsumedImmediateDodge(compatMode = true))
+        analyzer.consumeImmediateDodgeSignals()
+        assertFalse(analyzer.hasUnconsumedImmediateDodge(compatMode = true))
+        now = 6000L
+        assertTrue(analyzer.hasAnyEnemySignal())
+        now++
+        assertFalse(analyzer.hasAnyEnemySignal())
+    }
+
+    @Test
+    fun `compatibility mode excludes a centered dodge after the frame is evicted`() {
+        var now = 1000L
+        val analyzer = DynamicScreenAnalyzer { now }
+        analyzer.pushFrame(listOf(box(DetectionLabel.ENEMY_DODGE, 0.5f, 0.5f)))
+        repeat(6) {
+            now += 10L
+            analyzer.pushFrame(emptyList())
+        }
+        assertTrue(analyzer.hasUnconsumedImmediateDodge(compatMode = false))
+        assertFalse(analyzer.hasUnconsumedImmediateDodge(compatMode = true))
+        analyzer.clear()
+        assertFalse(analyzer.hasAnyEnemySignal())
+        assertFalse(analyzer.hasUnconsumedImmediateDodge(compatMode = false))
+    }
 }

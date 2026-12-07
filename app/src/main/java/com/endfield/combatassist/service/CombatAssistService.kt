@@ -13,6 +13,7 @@ import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.os.IBinder
 import android.os.Process
+import android.os.SystemClock
 import androidx.core.app.NotificationCompat
 import com.endfield.combatassist.R
 import com.endfield.combatassist.data.ConfigRepository
@@ -42,6 +43,9 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
@@ -79,7 +83,7 @@ class CombatAssistService : Service() {
     private val exceptionHandler = CoroutineExceptionHandler { _, throwable ->
         if (throwable is CancellationException) return@CoroutineExceptionHandler
         CrashLogger.record(applicationContext, "CombatAssistService", throwable)
-        cleanupPipeline(keepOverlay = false)
+        loopJob?.cancel()
         AssistRuntimeBus.resetStopped("运行异常: ${throwable.message ?: throwable.javaClass.simpleName}")
         runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
         runCatching { stopSelf() }
@@ -97,11 +101,13 @@ class CombatAssistService : Service() {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default + exceptionHandler)
     private lateinit var repo: ConfigRepository
+    @Volatile
     private var config: CombatConfig = CombatConfig()
+    @Volatile
     private var calibration: CalibrationProfile = CalibrationProfile()
 
     @Volatile
-    private var currentModelPath: String? = null
+    private var inferenceWarning: String? = null
 
     private var touchBackend: TouchBackend? = null
     private var captureManager: ScreenCaptureManager? = null
@@ -163,179 +169,214 @@ class CombatAssistService : Service() {
     }
 
     private fun startAssistPipeline(resultCode: Int, resultData: Intent) {
-        loopJob?.cancel()
-        cleanupPipeline(keepOverlay = false)
-
+        if (loopJob?.isCompleted == false) return
+        paused = false
         loopJob = scope.launch(inferenceDispatcher) {
-            repo.ensureMigrated()
-            config = repo.configFlow.first()
-            calibration = repo.calibrationFlow.first()
-            val modelPath = repo.modelPathFlow.first()
-            currentModelPath = modelPath
-
-            if (modelPath.isNullOrBlank()) {
-                AssistRuntimeBus.resetStopped("请先导入 autofightv13.onnx 模型（支持从 MaaEnd APK 提取）")
-                stopForeground(STOP_FOREGROUND_REMOVE)
-                stopSelf()
-                return@launch
+            try {
+                runPipeline(resultCode, resultData)
+            } finally {
+                cleanupPipeline()
             }
+        }
+    }
 
-            val det = OnnxDetector(applicationContext.applicationInfo.nativeLibraryDir)
-            val loadRes = det.loadModel(modelPath, config.inferenceBackend)
-            if (loadRes.isFailure) {
-                det.close()
-                AssistRuntimeBus.resetStopped("加载模型失败: ${loadRes.exceptionOrNull()?.message}")
-                stopForeground(STOP_FOREGROUND_REMOVE)
-                stopSelf()
-                return@launch
-            }
-            detector = det
+    private suspend fun runPipeline(resultCode: Int, resultData: Intent) = coroutineScope {
+        repo.ensureMigrated()
+        config = repo.configFlow.first()
+        calibration = repo.calibrationFlow.first()
+        val modelPath = repo.modelPathFlow.first()
+        inferenceWarning = null
 
-            val mpm = getSystemService(MediaProjectionManager::class.java)
-            val projection = runCatching { mpm.getMediaProjection(resultCode, resultData) }.getOrNull()
-            if (projection == null) {
-                det.close()
-                AssistRuntimeBus.resetStopped("创建 MediaProjection 失败")
-                stopForeground(STOP_FOREGROUND_REMOVE)
-                stopSelf()
-                return@launch
-            }
+        if (modelPath.isNullOrBlank()) {
+            finishService("请先导入 autofightv13.onnx 模型（支持从 MaaEnd APK 提取）")
+            return@coroutineScope
+        }
 
-            val cap = ScreenCaptureManager(applicationContext, projection)
-            val capStartRes = runCatching { cap.start() }
-            if (capStartRes.isFailure) {
-                val err = capStartRes.exceptionOrNull()!!
-                CrashLogger.record(applicationContext, "ScreenCaptureStart", err)
-                cap.stop()
-                det.close()
-                AssistRuntimeBus.resetStopped("启动屏幕采集失败: ${err.message}")
-                stopForeground(STOP_FOREGROUND_REMOVE)
-                stopSelf()
-                return@launch
-            }
-            captureManager = cap
+        val det = OnnxDetector(applicationContext.applicationInfo.nativeLibraryDir)
+        val loadRes = det.loadModel(modelPath, config.inferenceBackend)
+        if (loadRes.isFailure) {
+            det.close()
+            finishService("加载模型失败: ${loadRes.exceptionOrNull()?.message}")
+            return@coroutineScope
+        }
+        detector = det
+        currentCoroutineContext().ensureActive()
 
-            val backend: TouchBackend = when (config.inputBackend) {
-                InputBackendType.ROOT_TOUCH_MIXER -> RootTouchMixerBackend(applicationContext)
-                InputBackendType.SHIZUKU_INJECT -> ShizukuTouchBackend(applicationContext) {
-                    val m = cap.metrics
-                    m.screenW to m.screenH
-                }
-                InputBackendType.VISUAL_ONLY -> NoOpTouchBackend()
-            }
+        val mpm = getSystemService(MediaProjectionManager::class.java)
+        val projection = runCatching { mpm.getMediaProjection(resultCode, resultData) }.getOrNull()
+        if (projection == null) {
+            finishService("创建 MediaProjection 失败")
+            return@coroutineScope
+        }
 
-            val backendRes = backend.start()
-            if (backendRes.isFailure) {
-                cap.stop()
-                det.close()
-                AssistRuntimeBus.resetStopped("输入后端启动失败: ${backendRes.exceptionOrNull()?.message}")
-                stopForeground(STOP_FOREGROUND_REMOVE)
-                stopSelf()
-                return@launch
-            }
-            touchBackend = backend
-            AssistRuntimeBus.activeTouchBackend = backend
+        val cap = ScreenCaptureManager(applicationContext, projection)
+        captureManager = cap
+        val capStartRes = runCatching { cap.start() }
+        if (capStartRes.isFailure) {
+            val err = capStartRes.exceptionOrNull()!!
+            CrashLogger.record(applicationContext, "ScreenCaptureStart", err)
+            finishService("启动屏幕采集失败: ${err.message}")
+            return@coroutineScope
+        }
+        val initialInput = config.inputBackend
+        val backend = makeInput(initialInput, cap)
+        touchBackend = backend
+        val backendRes = backend.start()
+        currentCoroutineContext().ensureActive()
+        if (backendRes.isFailure) {
+            finishService("输入后端启动失败: ${backendRes.exceptionOrNull()?.message}")
+            return@coroutineScope
+        }
+        AssistRuntimeBus.activeTouchBackend = backend
 
-            val blockFrames = EndAxisTimeline.loadBlockFramesFromAssets(applicationContext)
-            val eng = CombatEngine(
-                analyzer = DynamicScreenAnalyzer(),
-                blockFramesMap = blockFrames,
-            )
-            engine = eng
+        val blockFrames = EndAxisTimeline.loadBlockFramesFromAssets(applicationContext)
+        val eng = CombatEngine(
+            analyzer = DynamicScreenAnalyzer(),
+            blockFramesMap = blockFrames,
+        )
+        engine = eng
 
-            launch(Dispatchers.Main) {
-                setupOverlays()
-            }
+        launch(Dispatchers.Main) {
+            setupOverlays()
+        }
 
-            // Watch live config & calibration updates while running.
-            val cfgWatch = launch(Dispatchers.Default) {
-                repo.configFlow.collect { updated ->
-                    val prevDebug = config.showDebugBoxes
-                    val prevBackend = config.inferenceBackend
-                    config = updated
-                    if (prevDebug != updated.showDebugBoxes) {
-                        launch(Dispatchers.Main) {
-                            debugOverlay?.setVisible(updated.showDebugBoxes)
-                        }
-                    }
-                    if (prevBackend != updated.inferenceBackend) {
-                        val activePath = currentModelPath
-                        if (!activePath.isNullOrBlank()) {
-                            launch(inferenceDispatcher) {
-                                val reloadRes = det.loadModel(activePath, updated.inferenceBackend)
-                                AssistRuntimeBus.update { st ->
-                                    if (reloadRes.isSuccess) {
-                                        st.copy(
-                                            activeInferenceTag = det.activeBackendTag,
-                                            statusText = "已切换推理引擎: ${det.activeBackendTag}",
-                                            lastError = null,
-                                        )
-                                    } else {
-                                        st.copy(
-                                            lastError = "切换推理引擎失败: ${reloadRes.exceptionOrNull()?.message}",
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    floatingOverlay?.updateQuickToggles(updated)
-                }
-            }
-            val calWatch = launch(Dispatchers.Default) {
-                repo.calibrationFlow.collect { updated ->
-                    calibration = updated
+        // Watch live config & calibration updates while running.
+        val cfgWatch = launch {
+            repo.configFlow.collect { updated ->
+                val prevDebug = config.showDebugBoxes
+                val prevBackend = config.inferenceBackend
+                config = updated
+                if (prevDebug != updated.showDebugBoxes) {
                     launch(Dispatchers.Main) {
-                        debugOverlay?.updateCalibration(updated)
+                        debugOverlay?.setVisible(updated.showDebugBoxes)
                     }
                 }
+                if (prevBackend != updated.inferenceBackend) {
+                    eng.reset(touchBackend)
+                    touchBackend?.releaseAll()
+                    val reload = det.loadModel(modelPath, updated.inferenceBackend)
+                    inferenceWarning = reload.exceptionOrNull()?.let { "切换推理引擎失败: ${it.message}" }
+                    AssistRuntimeBus.update { st ->
+                        st.copy(
+                            activeInferenceTag = det.activeBackendTag,
+                            statusText = inferenceWarning ?: "已切换推理引擎: ${det.activeBackendTag}",
+                            lastError = inferenceWarning,
+                        )
+                    }
+                }
+                floatingOverlay?.updateQuickToggles(updated)
             }
-
-            AssistRuntimeBus.update {
-                it.copy(
-                    serviceRunning = true,
-                    paused = false,
-                    statusText = "辅助已就绪 (${det.activeBackendTag})",
-                    backendName = backend.name,
-                    activeInferenceTag = det.activeBackendTag,
-                    lastError = null,
-                )
+        }
+        val calWatch = launch {
+            repo.calibrationFlow.collect { updated ->
+                calibration = updated
+                launch(Dispatchers.Main) {
+                    debugOverlay?.updateCalibration(updated)
+                }
             }
+        }
 
-            runInferenceLoop(cap, det, eng, backend)
+        currentCoroutineContext().ensureActive()
+        AssistRuntimeBus.update {
+            it.copy(
+                serviceRunning = true,
+                paused = false,
+                statusText = "辅助已就绪 (${det.activeBackendTag})",
+                backendName = backend.name,
+                activeInferenceTag = det.activeBackendTag,
+                lastError = null,
+            )
+        }
+
+        try {
+            runInferenceLoop(cap, det, eng, backend, initialInput)
+        } finally {
             cfgWatch.cancel()
             calWatch.cancel()
         }
+    }
+
+    private fun makeInput(type: InputBackendType, cap: ScreenCaptureManager): TouchBackend = when (type) {
+        InputBackendType.ROOT_TOUCH_MIXER -> RootTouchMixerBackend(applicationContext)
+        InputBackendType.SHIZUKU_INJECT -> ShizukuTouchBackend(applicationContext) {
+            cap.metrics.let { it.screenW to it.screenH }
+        }
+        InputBackendType.VISUAL_ONLY -> NoOpTouchBackend()
     }
 
     private suspend fun runInferenceLoop(
         cap: ScreenCaptureManager,
         det: OnnxDetector,
         eng: CombatEngine,
-        backend: TouchBackend,
+        initialBackend: TouchBackend,
+        initialInput: InputBackendType,
     ) {
-        var fpsWindowStart = System.currentTimeMillis()
+        var backend = initialBackend
+        var selectedInput = initialInput
+        var inputWarning: String? = null
+        val latency = FrameLatencyWindow()
+        var frameP95Ms = 0f
+        var previousInference = config.inferenceBackend
+        var previousMetrics = cap.metrics
+        var fpsWindowStart = SystemClock.elapsedRealtime()
         var framesInWindow = 0
         var lastFps = 0f
         var consecutiveErrors = 0
-        var lastFrameMs = System.currentTimeMillis()
+        var lastFrameMs = SystemClock.elapsedRealtime()
         var lastWaitingHudMs = 0L
 
-        while (scope.isActive) {
+        while (currentCoroutineContext().isActive) {
             if (!cap.isRunning()) {
-                cleanupPipeline(keepOverlay = false)
-                AssistRuntimeBus.resetStopped("系统停止了屏幕录制，请重新启动")
-                stopForeground(STOP_FOREGROUND_REMOVE)
-                stopSelf()
+                finishService("系统停止了屏幕录制，请重新启动")
                 return
             }
 
+            // Never reacquire exclusive physical input after the daemon exits: this
+            // includes both the emergency key chord and a lost status pipe.
+            if (backend is RootTouchMixerBackend && !backend.isAlive()) {
+                val reason = if (backend.emergencyStopped) "音量键紧急停止" else "Root 触控通道已退出"
+                finishService("$reason，请手动重新启动")
+                return
+            }
+
+            val requested = config.inputBackend
+            if (requested != selectedInput) {
+                eng.reset(backend)
+                backend.releaseAll()
+                AssistRuntimeBus.activeTouchBackend = null
+                backend.stop()
+                selectedInput = requested
+                val next = makeInput(requested, cap)
+                touchBackend = next
+                val result = next.start()
+                currentCoroutineContext().ensureActive()
+                backend = if (result.isSuccess) next else {
+                    next.stop()
+                    NoOpTouchBackend()
+                }
+                touchBackend = backend
+                AssistRuntimeBus.activeTouchBackend = backend
+                inputWarning = result.exceptionOrNull()?.let { "切换触控失败，已转为纯视觉: ${it.message}" }
+                AssistRuntimeBus.update { it.copy(backendName = backend.name, lastError = inputWarning) }
+                latency.clear()
+                frameP95Ms = 0f
+                continue
+            }
+            if (previousInference != config.inferenceBackend) {
+                latency.clear()
+                frameP95Ms = 0f
+                previousInference = config.inferenceBackend
+            }
+
             if (paused) {
+                latency.clear()
+                frameP95Ms = 0f
                 eng.reset(backend)
                 AssistRuntimeBus.update {
                     it.copy(
                         paused = true,
                         statusText = "已暂停",
+                        frameP95Ms = 0f,
                         latestDetections = emptyList(),
                     )
                 }
@@ -343,7 +384,9 @@ class CombatAssistService : Service() {
                 continue
             }
 
-            if (!backend.isAlive() && config.inputBackend != InputBackendType.VISUAL_ONLY) {
+            if (backend is ShizukuTouchBackend && !backend.isAlive()) {
+                eng.reset(backend)
+                backend.releaseAll()
                 AssistRuntimeBus.update {
                     it.copy(statusText = "输入通道断开，尝试重连中...", lastError = "输入后端已断开")
                 }
@@ -352,14 +395,16 @@ class CombatAssistService : Service() {
                 continue
             }
 
-            val t0 = System.currentTimeMillis()
+            val t0 = SystemClock.elapsedRealtime()
             var waitMs = 16L
             try {
+                val beforeCapture = cap.metrics
+                val frameStartNs = System.nanoTime()
                 val result = cap.detectLatestFrame(det, config.confThreshold)
-                val inferMs = System.currentTimeMillis() - t0
+                val inferMs = SystemClock.elapsedRealtime() - t0
 
                 if (result == null) {
-                    val now = System.currentTimeMillis()
+                    val now = SystemClock.elapsedRealtime()
                     if (config.showDebugBoxes && now - lastFrameMs > 500L && now - lastWaitingHudMs >= 500L) {
                         val m = cap.metrics
                         debugOverlay?.updateWaiting(m.capW, m.capH, m.rotationDeg)
@@ -369,9 +414,18 @@ class CombatAssistService : Service() {
                     continue
                 }
 
-                lastFrameMs = System.currentTimeMillis()
+                currentCoroutineContext().ensureActive()
+                if (paused || config.inputBackend != selectedInput) continue
+                check(result.errorCode == 0) { "识别返回错误码 ${result.errorCode}" }
+                lastFrameMs = SystemClock.elapsedRealtime()
                 val boxes = result.boxes
                 val metrics = cap.metrics
+                if (metrics != previousMetrics || beforeCapture != metrics) {
+                    eng.reset(backend)
+                    backend.releaseAll()
+                    previousMetrics = metrics
+                    if (beforeCapture != metrics) continue
+                }
                 val outcome = eng.step(
                     detections = boxes,
                     screenW = metrics.screenW,
@@ -382,17 +436,19 @@ class CombatAssistService : Service() {
                     touchBackend = backend,
                 )
 
+                latency.record((System.nanoTime() - frameStartNs) / 1_000_000f)
+                currentCoroutineContext().ensureActive()
                 consecutiveErrors = 0
                 framesInWindow++
-                val now = System.currentTimeMillis()
+                val now = SystemClock.elapsedRealtime()
                 val elapsed = now - fpsWindowStart
                 if (elapsed >= 1000L) {
+                    frameP95Ms = latency.percentile95()
                     lastFps = framesInWindow * 1000f / elapsed.toFloat()
                     framesInWindow = 0
                     fpsWindowStart = now
                 }
 
-                val errMsg = if (result.errorCode != 0) "识别错误(${result.errorCode})" else null
                 AssistRuntimeBus.update {
                     it.copy(
                         serviceRunning = true,
@@ -400,11 +456,12 @@ class CombatAssistService : Service() {
                         combatState = outcome.state,
                         fps = lastFps,
                         inferMs = inferMs,
+                        frameP95Ms = frameP95Ms,
                         energyLevel = outcome.energyLevel,
                         characterCount = outcome.characterCount,
-                        statusText = errMsg ?: outcome.statusText,
+                        statusText = outcome.statusText,
                         activeInferenceTag = det.activeBackendTag,
-                        lastError = errMsg,
+                        lastError = inputWarning ?: inferenceWarning,
                         latestDetections = if (config.showDebugBoxes) boxes else emptyList(),
                     )
                 }
@@ -425,7 +482,7 @@ class CombatAssistService : Service() {
                         tapLabel = outcome.lastTapLabel,
                     )
                 }
-                floatingOverlay?.updateStatus(outcome.state, lastFps, inferMs, errMsg ?: outcome.statusText)
+                floatingOverlay?.updateStatus(outcome.state, lastFps, inferMs, outcome.statusText)
 
                 val targetDelayMs = if (config.showDebugBoxes && outcome.state == CombatState.IDLE) {
                     val debugTarget = if (config.combatFps <= 0) 0L else (1000L / config.combatFps.coerceIn(10, 120)).coerceAtLeast(1L)
@@ -433,24 +490,29 @@ class CombatAssistService : Service() {
                 } else {
                     outcome.recommendedDelayMs
                 }
-                val spent = System.currentTimeMillis() - t0
+                val spent = SystemClock.elapsedRealtime() - t0
                 waitMs = (targetDelayMs - spent).coerceAtLeast(0L)
             } catch (ce: CancellationException) {
                 throw ce
             } catch (t: Throwable) {
                 consecutiveErrors++
-                CrashLogger.record(applicationContext, "InferenceLoop[$consecutiveErrors]", t)
+                if (consecutiveErrors == 1) {
+                    latency.clear()
+                    frameP95Ms = 0f
+                    eng.reset(backend)
+                    backend.releaseAll()
+                    CrashLogger.record(applicationContext, "InferenceLoop", t)
+                }
                 AssistRuntimeBus.update {
                     it.copy(
+                        latestDetections = emptyList(),
+                        frameP95Ms = 0f,
                         statusText = "识别帧异常($consecutiveErrors): ${t.message ?: t.javaClass.simpleName}",
                         lastError = t.message ?: t.javaClass.simpleName,
                     )
                 }
                 if (consecutiveErrors > 20) {
-                    cleanupPipeline(keepOverlay = false)
-                    AssistRuntimeBus.resetStopped("连续识别异常过多，已自动停止: ${t.message}")
-                    stopForeground(STOP_FOREGROUND_REMOVE)
-                    stopSelf()
+                    finishService("连续识别异常过多，已自动停止: ${t.message}")
                     return
                 }
                 waitMs = 250L
@@ -476,10 +538,7 @@ class CombatAssistService : Service() {
                 initialConfig = config,
                 onTogglePause = {
                     paused = !paused
-                    if (paused) {
-                        engine?.reset(touchBackend)
-                        touchBackend?.releaseAll()
-                    }
+                    if (paused) releasePausedInput()
                     floatingOverlay?.setPausedUi(paused)
                 },
                 onToggleDebugBoxes = {
@@ -502,11 +561,17 @@ class CombatAssistService : Service() {
         }
     }
 
+    private fun releasePausedInput() {
+        scope.launch(inferenceDispatcher) {
+            engine?.reset(touchBackend)
+            touchBackend?.releaseAll()
+        }
+    }
+
     private fun openCalibrationOverlay() {
         if (calibrationOverlay != null) return
         paused = true
-        engine?.reset(touchBackend)
-        touchBackend?.releaseAll()
+        releasePausedInput()
         floatingOverlay?.setPausedUi(true)
 
         calibrationOverlay = CalibrationOverlay(
@@ -526,7 +591,7 @@ class CombatAssistService : Service() {
         ).apply { show() }
     }
 
-    private fun cleanupPipeline(keepOverlay: Boolean) {
+    private fun cleanupPipeline() {
         runCatching { engine?.reset(touchBackend) }
         runCatching { touchBackend?.stop() }
         runCatching { captureManager?.stop() }
@@ -535,19 +600,22 @@ class CombatAssistService : Service() {
         touchBackend = null
         captureManager = null
         detector = null
-        if (!keepOverlay) {
-            runCatching { calibrationOverlay?.dismiss() }
-            runCatching { debugOverlay?.dismiss() }
-            runCatching { floatingOverlay?.dismiss() }
-            calibrationOverlay = null
-            debugOverlay = null
-            floatingOverlay = null
-        }
+        runCatching { calibrationOverlay?.dismiss() }
+        runCatching { debugOverlay?.dismiss() }
+        runCatching { floatingOverlay?.dismiss() }
+        calibrationOverlay = null
+        debugOverlay = null
+        floatingOverlay = null
+    }
+
+    private fun finishService(message: String) {
+        AssistRuntimeBus.resetStopped(message)
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf()
     }
 
     private fun shutdownAndStop() {
         loopJob?.cancel()
-        cleanupPipeline(keepOverlay = false)
         AssistRuntimeBus.resetStopped()
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
@@ -555,10 +623,11 @@ class CombatAssistService : Service() {
 
     override fun onDestroy() {
         loopJob?.cancel()
-        cleanupPipeline(keepOverlay = false)
-        AssistRuntimeBus.resetStopped()
+        if (AssistRuntimeBus.state.value.serviceRunning) AssistRuntimeBus.resetStopped()
         scope.cancel()
-        runCatching { inferenceDispatcher.close() }
+        val job = loopJob
+        if (job == null) inferenceDispatcher.close()
+        else job.invokeOnCompletion { inferenceDispatcher.close() }
         super.onDestroy()
     }
 

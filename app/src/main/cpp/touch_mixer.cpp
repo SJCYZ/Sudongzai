@@ -50,6 +50,33 @@ int64_t nowMs() {
     return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
 }
 
+// Use the kernel event timestamps so delayed reads cannot turn three slow presses
+// into an emergency chord. Ignore release and autorepeat events.
+class EmergencyStopKey {
+public:
+    bool observe(const input_event& ev) {
+        if (ev.type != EV_KEY || ev.code != KEY_VOLUMEDOWN || ev.value != 1) return false;
+        const int64_t timeMs = static_cast<int64_t>(ev.input_event_sec) * 1000 +
+                               ev.input_event_usec / 1000;
+        if (count_ && timeMs < lastMs_) count_ = 0;
+        lastMs_ = timeMs;
+        const int64_t oldest = times_[next_];
+        times_[next_] = timeMs;
+        next_ = (next_ + 1) % 2;
+        if (count_ < 2) {
+            ++count_;
+            return false;
+        }
+        return timeMs - oldest <= 1500;
+    }
+
+private:
+    std::array<int64_t, 2> times_{};
+    int next_ = 0;
+    int count_ = 0;
+    int64_t lastMs_ = 0;
+};
+
 inline bool testBit(const uint8_t* bits, int bit) {
     return (bits[bit / 8] & (1u << (bit % 8))) != 0;
 }
@@ -545,29 +572,31 @@ int main(int argc, char** argv) {
         fcntl(STDIN_FILENO, F_SETFL, stdinFlags | O_NONBLOCK);
     }
 
-    // Wait briefly so Android InputManager registers the virtual touchscreen before grabbing physical.
-    usleep(150000);
-    if (ioctl(phys.fd, EVIOCGRAB, 1) < 0) {
-        std::fprintf(stderr, "{\"status\":\"error\",\"message\":\"EVIOCGRAB failed: %s\"}\n", std::strerror(errno));
-        std::fflush(stderr);
-        ioctl(ufd, UI_DEV_DESTROY);
-        close(ufd);
-        close(phys.fd);
-        return 4;
-    }
-
-    std::vector<int> volFds = openVolumeKeyDevices();
-
+    // Set up the input and parent-death watches before taking exclusive input.
     int epfd = epoll_create1(EPOLL_CLOEXEC);
     auto addEpoll = [epfd](int fd, uint32_t events) {
         epoll_event ev{};
         ev.events = events;
         ev.data.fd = fd;
-        epoll_ctl(epfd, EPOLL_CTL_ADD, fd, &ev);
+        return epoll_ctl(epfd, EPOLL_CTL_ADD, fd, &ev) == 0;
     };
-    addEpoll(phys.fd, EPOLLIN);
-    addEpoll(STDIN_FILENO, EPOLLIN | EPOLLHUP | EPOLLERR | EPOLLRDHUP);
-    for (int vfd : volFds) addEpoll(vfd, EPOLLIN);
+    std::vector<int> volFds = openVolumeKeyDevices();
+    bool volumeWatch = false;
+    for (int fd : volFds) {
+        if (addEpoll(fd, EPOLLIN)) volumeWatch = true;
+    }
+    if (epfd < 0 || !addEpoll(phys.fd, EPOLLIN) ||
+        !addEpoll(STDIN_FILENO, EPOLLIN | EPOLLHUP | EPOLLERR | EPOLLRDHUP) || !volumeWatch) {
+        std::fprintf(stderr, "{\"status\":\"error\",\"message\":\"input or emergency-stop monitoring unavailable\"}\n");
+        return 3;
+    }
+
+    // Wait briefly so Android InputManager registers the virtual touchscreen before grabbing physical.
+    usleep(150000);
+    if (ioctl(phys.fd, EVIOCGRAB, 1) < 0) {
+        std::fprintf(stderr, "{\"status\":\"error\",\"message\":\"EVIOCGRAB failed: %s\"}\n", std::strerror(errno));
+        return 4;
+    }
 
     std::printf(
         "{\"status\":\"ready\",\"phys\":\"%s\",\"name\":\"%s\",\"minX\":%d,\"maxX\":%d,\"minY\":%d,\"maxY\":%d}\n",
@@ -577,8 +606,15 @@ int main(int argc, char** argv) {
 
     TouchMixer mixer(phys, ufd, swapAxes, flipX, flipY);
     std::string cmdBuffer;
-    std::vector<int64_t> volPressTimestamps;
+    EmergencyStopKey stopKey;
     bool running = true;
+    bool emergencyStop = false;
+    auto checkEmergencyKey = [&](const input_event& ev) {
+        if (stopKey.observe(ev)) {
+            emergencyStop = true;
+            running = false;
+        }
+    };
 
     std::array<epoll_event, 16> events{};
     while (running && !g_signal_stop) {
@@ -592,15 +628,15 @@ int main(int argc, char** argv) {
         const int64_t currentMs = nowMs();
         mixer.processExpiredTaps(currentMs);
 
-        for (int i = 0; i < nfds; ++i) {
+        for (int i = 0; i < nfds && running; ++i) {
             const int fd = events[i].data.fd;
             const uint32_t mask = events[i].events;
 
+            if (mask & (EPOLLHUP | EPOLLERR | EPOLLRDHUP)) {
+                running = false;
+                break;
+            }
             if (fd == STDIN_FILENO) {
-                if (mask & (EPOLLHUP | EPOLLERR | EPOLLRDHUP)) {
-                    running = false;
-                    break;
-                }
                 if (mask & EPOLLIN) {
                     char rx[1024];
                     while (true) {
@@ -648,34 +684,25 @@ int main(int argc, char** argv) {
                 }
             } else if (fd == phys.fd) {
                 input_event buf[64];
-                while (true) {
+                while (running) {
                     const ssize_t n = read(phys.fd, buf, sizeof(buf));
                     if (n <= 0) break;
                     const size_t cnt = static_cast<size_t>(n) / sizeof(input_event);
-                    for (size_t k = 0; k < cnt; ++k) {
+                    for (size_t k = 0; k < cnt && running; ++k) {
+                        // Some devices multiplex the volume key on the grabbed touchscreen.
+                        checkEmergencyKey(buf[k]);
                         mixer.handlePhysicalEvent(buf[k]);
                     }
                 }
             } else {
                 // Emergency kill switch: 3 rapid Volume-Down presses within 1.5s.
                 input_event kbuf[16];
-                while (true) {
+                while (running) {
                     const ssize_t n = read(fd, kbuf, sizeof(kbuf));
                     if (n <= 0) break;
                     const size_t cnt = static_cast<size_t>(n) / sizeof(input_event);
-                    for (size_t k = 0; k < cnt; ++k) {
-                        if (kbuf[k].type == EV_KEY && kbuf[k].code == KEY_VOLUMEDOWN && kbuf[k].value == 1) {
-                            const int64_t t = nowMs();
-                            volPressTimestamps.push_back(t);
-                            volPressTimestamps.erase(
-                                std::remove_if(volPressTimestamps.begin(), volPressTimestamps.end(),
-                                               [t](int64_t ts) { return t - ts > 1500; }),
-                                volPressTimestamps.end()
-                            );
-                            if (volPressTimestamps.size() >= 3) {
-                                running = false;
-                            }
-                        }
+                    for (size_t k = 0; k < cnt && running; ++k) {
+                        checkEmergencyKey(kbuf[k]);
                     }
                 }
             }
@@ -689,5 +716,9 @@ int main(int argc, char** argv) {
     close(phys.fd);
     ioctl(ufd, UI_DEV_DESTROY);
     close(ufd);
+    if (emergencyStop) {
+        std::puts("{\"status\":\"emergency_stop\"}");
+        std::fflush(stdout);
+    }
     return 0;
 }

@@ -12,6 +12,7 @@ import android.os.HandlerThread
 import android.view.Display
 import android.view.Surface
 import android.view.WindowManager
+import com.endfield.combatassist.util.fullDisplayBounds
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.atomic.AtomicBoolean
@@ -219,7 +220,7 @@ class ScreenCaptureManager(
             else -> 0
         }
 
-        val bounds = wm?.maximumWindowMetrics?.bounds
+        val bounds = wm?.fullDisplayBounds()
         val mode = defaultDisplay?.mode
         val (w, h) = resolveOrientedDimensions(
             boundsW = bounds?.width() ?: 0,

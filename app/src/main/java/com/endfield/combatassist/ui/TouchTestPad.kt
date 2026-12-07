@@ -26,6 +26,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.key
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -49,6 +50,10 @@ import com.endfield.combatassist.ui.theme.ControlShape
 import com.endfield.combatassist.ui.theme.MetricItem
 import com.endfield.combatassist.ui.theme.SectionCard
 import com.endfield.combatassist.ui.theme.UiColors
+import com.endfield.combatassist.util.fullDisplayBounds
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -56,32 +61,43 @@ import kotlinx.coroutines.launch
 fun TouchTestPadScreen(
     selectedBackend: InputBackendType,
 ) {
+    key(selectedBackend) { TouchTestPadForBackend(selectedBackend) }
+}
+
+@Composable
+private fun TouchTestPadForBackend(selectedBackend: InputBackendType) {
+    val allowInjection = selectedBackend != InputBackendType.VISUAL_ONLY
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
     var standaloneBackend by remember { mutableStateOf<TouchBackend?>(null) }
-    var backendStatus by remember { mutableStateOf("未启动独立测试通道") }
+    var startJob by remember { mutableStateOf<Job?>(null) }
+    var starting by remember { mutableStateOf(false) }
+    var backendStatus by remember { mutableStateOf(if (allowInjection) "未启动独立测试通道" else "仅视觉模式，可手动测试触点") }
     var cancelCount by remember { mutableIntStateOf(0) }
     var maxConcurrentTouches by remember { mutableIntStateOf(0) }
     var testViewRef by remember { mutableStateOf<MultiTouchPadView?>(null) }
 
     DisposableEffect(Unit) {
         onDispose {
+            startJob?.cancel()
             standaloneBackend?.stop()
             standaloneBackend = null
         }
     }
 
-    fun activeBackend(): TouchBackend? = AssistRuntimeBus.activeTouchBackend ?: standaloneBackend
+    fun activeBackend(): TouchBackend? = if (allowInjection) {
+        AssistRuntimeBus.activeTouchBackend ?: standaloneBackend?.takeIf { it.isAlive() }
+    } else null
 
+    @Suppress("DEPRECATION")
     fun readScreenInfo(): Triple<Int, Int, Int> {
         val wm = context.getSystemService(WindowManager::class.java)
-        val b = wm.maximumWindowMetrics.bounds
+        val b = wm?.fullDisplayBounds()
         val display = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            runCatching { context.display }.getOrNull() ?: wm.defaultDisplay
+            runCatching { context.display }.getOrNull() ?: wm?.defaultDisplay
         } else {
-            @Suppress("DEPRECATION")
-            wm.defaultDisplay
+            wm?.defaultDisplay
         }
         val rot = when (display?.rotation) {
             Surface.ROTATION_90 -> 90
@@ -89,7 +105,9 @@ fun TouchTestPadScreen(
             Surface.ROTATION_270 -> 270
             else -> 0
         }
-        return Triple(b.width().coerceAtLeast(1), b.height().coerceAtLeast(1), rot)
+        val metrics = context.resources.displayMetrics
+        return Triple((b?.width() ?: metrics.widthPixels).coerceAtLeast(1),
+            (b?.height() ?: metrics.heightPixels).coerceAtLeast(1), rot)
     }
 
     fun targetNormCoords(): Triple<Float, Float, Int> {
@@ -141,27 +159,38 @@ fun TouchTestPadScreen(
 
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Button(
+                    enabled = allowInjection && !starting,
                     onClick = {
                         if (AssistRuntimeBus.activeTouchBackend != null) {
                             backendStatus = "正在复用运行中服务通道 (${AssistRuntimeBus.activeTouchBackend?.name})"
                             return@Button
                         }
-                        scope.launch {
-                            standaloneBackend?.stop()
-                            val b: TouchBackend = when (selectedBackend) {
-                                InputBackendType.SHIZUKU_INJECT -> ShizukuTouchBackend(context) {
-                                    val (w, h, _) = readScreenInfo()
-                                    w to h
-                                }
-                                else -> RootTouchMixerBackend(context)
+                        val b: TouchBackend = when (selectedBackend) {
+                            InputBackendType.SHIZUKU_INJECT -> ShizukuTouchBackend(context) {
+                                val (w, h, _) = readScreenInfo()
+                                w to h
                             }
-                            backendStatus = "正在启动 ${b.name}..."
-                            val res = b.start()
-                            if (res.isSuccess) {
-                                standaloneBackend = b
-                                backendStatus = "${b.name} 已就绪（连按3次音量下键可退出）"
-                            } else {
-                                backendStatus = "启动失败: ${res.exceptionOrNull()?.message}"
+                            InputBackendType.ROOT_TOUCH_MIXER -> RootTouchMixerBackend(context)
+                            InputBackendType.VISUAL_ONLY -> return@Button
+                        }
+                        standaloneBackend?.stop()
+                        standaloneBackend = b
+                        starting = true
+                        startJob = scope.launch(start = CoroutineStart.UNDISPATCHED) {
+                            var ready = false
+                            try {
+                                backendStatus = "正在启动 ${b.name}..."
+                                val res = b.start()
+                                ensureActive()
+                                ready = res.isSuccess
+                                backendStatus = if (ready) "${b.name} 已就绪"
+                                    else "启动失败: ${res.exceptionOrNull()?.message}"
+                            } finally {
+                                if (!ready) {
+                                    b.stop()
+                                    if (standaloneBackend === b) standaloneBackend = null
+                                }
+                                starting = false
                             }
                         }
                     },
@@ -174,7 +203,9 @@ fun TouchTestPadScreen(
                     Text("启动测试", fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
                 }
                 OutlinedButton(
+                    enabled = allowInjection,
                     onClick = {
+                        startJob?.cancel()
                         standaloneBackend?.stop()
                         standaloneBackend = null
                         backendStatus = "已停止独立测试通道"
@@ -198,6 +229,7 @@ fun TouchTestPadScreen(
 
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedButton(
+                    enabled = allowInjection,
                     onClick = {
                         val b = activeBackend() ?: return@OutlinedButton
                         val (nx, ny, rot) = targetNormCoords()
@@ -210,6 +242,7 @@ fun TouchTestPadScreen(
                     Text("单次点击", fontSize = 12.sp)
                 }
                 OutlinedButton(
+                    enabled = allowInjection,
                     onClick = {
                         val b = activeBackend() ?: return@OutlinedButton
                         val (nx, ny, rot) = targetNormCoords()
@@ -222,6 +255,7 @@ fun TouchTestPadScreen(
                     Text("1.5s 长按", fontSize = 12.sp)
                 }
                 OutlinedButton(
+                    enabled = allowInjection,
                     onClick = {
                         val b = activeBackend() ?: return@OutlinedButton
                         scope.launch {

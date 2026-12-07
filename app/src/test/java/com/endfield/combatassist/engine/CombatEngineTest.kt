@@ -325,4 +325,22 @@ class CombatEngineTest {
         assertEquals(CombatState.COMBAT, out120.state)
         assertEquals(8L, out120.recommendedDelayMs)
     }
+
+    @Test
+    fun `reset requires fresh combat evidence before dispatching again`() {
+        var now = 4000L
+        val analyzer = DynamicScreenAnalyzer { now }
+        val engine = CombatEngine(analyzer, clockMs = { now })
+        val backend = RecordingBackend()
+        val cal = CalibrationProfile()
+        val cfg = CombatConfig()
+        engine.step(listOf(box(DetectionLabel.ENEMY_DODGE, 0.1f, 0.3f)), 1920, 1080, 90, cfg, cal, backend)
+        assertEquals(1, backend.taps.size)
+        engine.reset(backend)
+        now += 400L
+        val step = engine.step(emptyList(), 1920, 1080, 90, cfg, cal, backend)
+        assertEquals(CombatState.IDLE, step.state)
+        assertTrue(step.triggeredActions.isEmpty())
+        assertEquals(1, backend.taps.size)
+    }
 }

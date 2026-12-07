@@ -76,20 +76,23 @@ class ConfigRepository(private val context: Context) {
         }
     }
 
-    suspend fun saveModelPath(path: String?) {
-        context.dataStore.edit { prefs ->
-            if (path == null) {
-                prefs.remove(KEY_MODEL_PATH)
-            } else {
+    /** Commit the new selection and its rollback path in one DataStore update. */
+    internal suspend fun activateModelPath(path: String): String? {
+        val saved = context.dataStore.edit { prefs ->
+            val active = prefs[KEY_MODEL_PATH]
+            if (active != path) {
+                if (active == null) prefs.remove(KEY_PREVIOUS_MODEL_PATH) else prefs[KEY_PREVIOUS_MODEL_PATH] = active
                 prefs[KEY_MODEL_PATH] = path
             }
         }
+        return saved[KEY_PREVIOUS_MODEL_PATH]
     }
 
     companion object {
         private val KEY_CONFIG = stringPreferencesKey("combat_config_json")
         private val KEY_CALIBRATION = stringPreferencesKey("calibration_profile_json")
         private val KEY_MODEL_PATH = stringPreferencesKey("onnx_model_path")
+        private val KEY_PREVIOUS_MODEL_PATH = stringPreferencesKey("previous_onnx_model_path")
         private val KEY_SCHEMA_VERSION = intPreferencesKey("config_schema_version")
         private const val CURRENT_SCHEMA_VERSION = 2
     }

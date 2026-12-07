@@ -1,7 +1,10 @@
 package com.endfield.combatassist.input
 
 import android.content.Context
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.withContext
 import java.io.BufferedReader
 import java.io.BufferedWriter
@@ -24,11 +27,16 @@ class RootTouchMixerBackend(
     override val name: String = "RootTouchMixer"
 
     private val writeLock = ReentrantLock()
+    @Volatile
     private var process: Process? = null
     private var writer: BufferedWriter? = null
 
     @Volatile
     private var alive: Boolean = false
+
+    @Volatile
+    var emergencyStopped: Boolean = false
+        private set
 
     override suspend fun start(): Result<Unit> = withContext(Dispatchers.IO) {
         stop()
@@ -39,30 +47,39 @@ class RootTouchMixerBackend(
             val pb = ProcessBuilder("su", "-c", "chmod 755 '${binPath.absolutePath}' && exec '${binPath.absolutePath}'")
             pb.redirectErrorStream(true)
             val proc = pb.start()
-            process = proc
-
-            val reader = BufferedReader(InputStreamReader(proc.inputStream))
-            val readyLine = reader.readLine()
-                ?: error("touch_mixer 启动后立即退出（请检查 Root 权限与 /dev/uinput）")
-            if (!readyLine.contains("\"status\":\"ready\"")) {
-                error("touch_mixer 初始化失败: $readyLine")
+            writeLock.withLock {
+                emergencyStopped = false
+                process = proc
+                writer = BufferedWriter(OutputStreamWriter(proc.outputStream))
             }
-
-            // Drain daemon stdout (e.g. PONG) in background so pipe never stalls.
+            val ready = CompletableDeferred<Unit>()
             Thread({
-                runCatching {
-                    while (reader.readLine() != null) {
-                        // discard
+                try {
+                    BufferedReader(InputStreamReader(proc.inputStream)).use { reader ->
+                        val first = reader.readLine() ?: error("touch_mixer 启动后立即退出（请检查 Root 权限与 /dev/uinput）")
+                        check(first.contains("\"status\":\"ready\"")) { "touch_mixer 初始化失败: $first" }
+                        writeLock.withLock {
+                            check(process === proc) { "触控通道已停止" }
+                            alive = true
+                        }
+                        ready.complete(Unit)
+                        reader.forEachLine { line ->
+                            if (line.contains("\"status\":\"emergency_stop\"")) {
+                                writeLock.withLock { if (process === proc) emergencyStopped = true }
+                            }
+                        }
                     }
-                }.also {
-                    alive = false
+                } catch (e: Exception) {
+                    ready.completeExceptionally(e)
+                } finally {
+                    writeLock.withLock { if (process === proc) alive = false }
                 }
             }, "touch-mixer-drain").apply { isDaemon = true }.start()
-
-            writer = BufferedWriter(OutputStreamWriter(proc.outputStream))
-            alive = true
+            check(withTimeoutOrNull(30_000L) { ready.await(); true } == true) { "等待 Root 触控通道启动超时" }
+            Unit
         }.onFailure {
             stop()
+            if (it is CancellationException) throw it
         }
     }
 
@@ -117,12 +134,9 @@ class RootTouchMixerBackend(
     override fun isAlive(): Boolean = alive && process?.isAlive == true
 
     override fun stop() {
-        alive = false
         writeLock.withLock {
-            runCatching {
-                writer?.write("QUIT\n")
-                writer?.flush()
-            }
+            alive = false
+            // EOF is the native daemon's shutdown signal, including during startup.
             runCatching { writer?.close() }
             runCatching { process?.destroy() }
             writer = null

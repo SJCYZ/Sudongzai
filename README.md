@@ -87,7 +87,7 @@ python tools/export_qnn_models.py --input autofightv13.onnx --outdir dist \
 环境要求：
 - JDK 17+
 - Android SDK（`compileSdk 37`、`targetSdk 36`、`minSdk 29`）
-- Android NDK `29.0.13599879` 与 CMake `3.31.6`（构建时自动编译 `touch_mixer.cpp` 为 `libtouch_mixer.so` 并构建 `libvision_jni.so`）
+- Android NDK `29.0.14206865` 与 CMake `3.31.6`（构建时自动编译 `touch_mixer.cpp` 为 `libtouch_mixer.so` 并构建 `libvision_jni.so`）
 
 ```bash
 git clone https://github.com/neverclover/Sudongzai.git
