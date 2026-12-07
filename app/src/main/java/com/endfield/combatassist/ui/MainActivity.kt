@@ -1234,7 +1234,7 @@ private fun LegalNoticeDialog(
                     lineHeight = 17.sp,
                 )
                 Text(
-                    text = "2. 开源致谢\n• MaaEnd (github.com/MaaEnd/MaaEnd, GNU AGPL-3.0)：22 类战斗视觉标签体系、状态分析参考及干员动作帧表 (endaxis_block_frames.json)。本仓库不内置 .onnx 权重文件。\n• EndAxis (www.end-axis.com)：兼容排轴分享码格式。\n• 依赖组件：ONNX Runtime (MIT)、Qualcomm QNN Runtime (Maven SDK Terms)、Shizuku (Apache-2.0)、libsu (Apache-2.0)、AndroidX/Compose (Apache-2.0)。",
+                    text = "2. 开源贡献与致谢\n• MaaEnd 原项目及贡献者 (github.com/MaaEnd/MaaEnd, GNU AGPL-3.0)：提供原版战斗视觉检测模型 (autofightv13.onnx) 与 22 类标签体系、状态分析参考设计及干员动作帧表 (endaxis_block_frames.json)；仓库内衍生量化模型均以相同 AGPL-3.0 协议发布并标明修改记录。\n• EndAxis (www.end-axis.com)：兼容排轴分享码格式。\n• 依赖组件：ONNX Runtime (MIT)、Qualcomm QNN Runtime (Maven SDK Terms)、Shizuku (Apache-2.0)、libsu (Apache-2.0)、AndroidX/Compose (Apache-2.0)。",
                     fontSize = 12.sp,
                     lineHeight = 17.sp,
                 )

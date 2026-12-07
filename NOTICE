@@ -24,19 +24,24 @@ file for more details.
   Copyright (C) MaaEnd Contributors
   License: GNU Affero General Public License v3.0 (GNU AGPL-3.0)
 
-  Sudongzai acknowledges and attributes the MaaEnd open-source project for:
-    1) The 22-class YOLO11s combat detection labels (`autofightv13`, class
-       indices 0..21 mapped in `DetectionLabel`);
+  Sudongzai acknowledges and attributes the MaaEnd open-source project as an
+  Upstream Core Contributor (see `CONTRIBUTORS.md`) for:
+    1) The original YOLO11s combat detection model (`models/autofightv13.onnx`)
+       and 22-class detection taxonomy (`autofightv13`, class indices 0..21
+       mapped in `DetectionLabel`);
     2) Sliding-window combat HUD and state analysis design reference reflected
        in `DynamicScreenAnalyzer.kt`;
     3) Operator skill animation frame duration data packaged at
        `app/src/main/assets/endaxis_block_frames.json`.
 
-  Model Weight Non-Distribution Notice:
-  No `.onnx` neural network model weights are bundled or distributed in this
-  source repository. Users obtain and import `autofightv13.onnx` directly from
-  official MaaEnd releases (or locally convert/quantize their copy via
-  `tools/export_qnn_models.py`) under the terms of GNU AGPL-3.0.
+  Model Distribution & Modification Notice (GNU AGPL-3.0 Sections 4 & 5):
+  `models/autofightv13.onnx` is redistributed verbatim from MaaEnd under
+  GNU AGPL-3.0. The derived models in `models/` (`*_640x320_qnn_w8a16.onnx`,
+  `*_640x384_qnn_w8a16.onnx`, `*_640x320_fp16.onnx`, `*_640x384_fp16.onnx`)
+  were modified on 2026-12-07 by neverclover via `tools/export_qnn_models.py`
+  (static spatial input reshape + FP16/W8A16 quantization) and are distributed
+  under the same GNU AGPL-3.0 license with full modification details and
+  checksums in `models/README.md`.
 
 * EndAxis (https://www.end-axis.com/)
   Sudongzai credits EndAxis for its community combat rotation timeline

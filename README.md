@@ -50,10 +50,15 @@ flowchart LR
 
 ### 2. 导入检测模型
 
-本仓库不内置、不分发任何 `.onnx` 模型权重文件。请先从上游 [MaaEnd Releases](https://github.com/MaaEnd/MaaEnd/releases) 获取官方模型或安装包：
+本仓库已在 [`models/`](./models/) 目录随库提供基于上游 **[MaaEnd](https://github.com/MaaEnd/MaaEnd)** 原版模型（`GNU AGPL-3.0`）整理的原版与移动端加速版 `.onnx` 模型（完整版权归属、修改记录与校验和见 [`models/README.md`](./models/README.md)）：
 
-- **直接导入**：在应用控制台点击模型导入，选择下载的 `autofightv13.onnx` 或 `MaaEnd-*.apk`（应用支持直接从 MaaEnd APK 内嵌压缩包中流式提取 `autofightv13.onnx`，无需手动解压）。
-- **导入静态转换模型**：使用下方 `tools/export_qnn_models.py` 将 `autofightv13.onnx` 转换为 `640x320` 或 `640x384` 的 FP16 / QNN W8A16 模型后导入手机，可在应用内运行测速确认硬件后端是否正常加载。
+- **直接下载本仓库 `models/` 中的模型**：
+  - 骁龙手机推荐：`models/autofightv13_640x320_qnn_w8a16.onnx`（9.4 MB）
+  - 骁龙平板 / 折叠屏推荐：`models/autofightv13_640x384_qnn_w8a16.onnx`（9.4 MB）
+  - 天玑 / Exynos / Tensor 机型推荐：`models/autofightv13_640x320_fp16.onnx`（18.1 MB）
+  - 原始上游基准：`models/autofightv13.onnx`（36.2 MB，未修改的 MaaEnd 原版）
+- **从 MaaEnd APK 直接提取**：也可在应用控制台点击模型导入，直接选取从 [MaaEnd Releases](https://github.com/MaaEnd/MaaEnd/releases) 下载的 `MaaEnd-*.apk`（应用会自动流式提取其中的 `autofightv13.onnx`）。
+- **自行本地转换**：运行下方 `tools/export_qnn_models.py` 即可基于 `models/autofightv13.onnx` 本地复现全部静态 FP16 / QNN W8A16 衍生模型。
 
 ### 3. 触控验证与按键校准
 
@@ -119,24 +124,46 @@ Sudongzai/
 │   │       └── vision/                        # ScreenCaptureManager 与 OnnxDetector 多后端推理封装
 │   └── test/                                  # 状态机、分析器、时间轴与坐标映射单元测试
 ├── docs/assets/                               # 项目图标资源 (logo.svg / logo.png)
+├── models/                                    # 战斗检测 ONNX 模型 (源自 MaaEnd 原版及衍生量化版，AGPL-3.0)
 ├── tools/export_qnn_models.py                 # 静态 640x320 / 640x384 FP16 & QNN W8A16 转换脚本
 ├── CONTRIBUTING.md                            # 贡献与开发规范
+├── CONTRIBUTORS.md                            # 贡献者与 MaaEnd 上游贡献清单
 ├── LICENSE                                    # GNU AGPL-3.0 许可证全文
 ├── NOTICE                                     # 版权归属、上游致谢与免责声明摘要
 └── THIRD_PARTY_NOTICES.md                     # 第三方组件与许可证清单
 ```
 
+## 贡献者 (Contributors)
+
+本项目遵循 GNU AGPL-3.0 协议，完整贡献归属请参阅 [`CONTRIBUTORS.md`](./CONTRIBUTORS.md)。特此单独列出上游核心贡献项目：
+
+<table>
+  <tr>
+    <td align="center" width="130">
+      <a href="https://github.com/MaaEnd/MaaEnd">
+        <img src="https://avatars.githubusercontent.com/u/246811593?v=4" width="76" alt="MaaEnd" /><br />
+        <strong>MaaEnd</strong>
+      </a>
+    </td>
+    <td>
+      <strong><a href="https://github.com/MaaEnd/MaaEnd">MaaEnd 原项目及全体贡献者 (Upstream Core Contributor)</a></strong><br />
+      <sub>遵循 <a href="https://github.com/MaaEnd/MaaEnd/blob/v2/LICENSE">GNU AGPL-3.0</a> · <a href="https://github.com/MaaEnd/MaaEnd/graphs/contributors">MaaEnd 贡献者名单</a></sub><br />
+      提供原版 YOLO11s 战斗目标检测模型 <code>models/autofightv13.onnx</code> 与 22 类检测标签体系、前台战斗滑动窗口状态分析参考设计，以及干员技能动作帧时长表 <code>app/src/main/assets/endaxis_block_frames.json</code>。
+    </td>
+  </tr>
+</table>
+
 ## 版权归属、开源致谢与免责声明
 
 ### 1. 开源许可证
 
-本项目（**速冻仔 / `Sudongzai`**，`Copyright (C) 2026 neverclover`）基于 [GNU Affero General Public License v3.0 (`GNU AGPL-3.0`)](./LICENSE) 开源发布。任何基于本项目的修改版本、衍生分发或网络服务部署，均须按照 GNU AGPL-3.0 条款开放对应源代码并保留完整的版权与上游归属声明（详见 [`NOTICE`](./NOTICE) 与 [`THIRD_PARTY_NOTICES.md`](./THIRD_PARTY_NOTICES.md)）。
+本项目（**速冻仔 / `Sudongzai`**，`Copyright (C) 2026 neverclover`）基于 [GNU Affero General Public License v3.0 (`GNU AGPL-3.0`)](./LICENSE) 开源发布。任何基于本项目的修改版本、衍生分发或网络服务部署，均须按照 GNU AGPL-3.0 条款开放对应源代码并保留完整的版权与上游归属声明（详见 [`NOTICE`](./NOTICE)、[`CONTRIBUTORS.md`](./CONTRIBUTORS.md) 与 [`THIRD_PARTY_NOTICES.md`](./THIRD_PARTY_NOTICES.md)）。
 
 ### 2. 上游项目致谢
 
 - **[MaaEnd](https://github.com/MaaEnd/MaaEnd)**（Copyright (C) MaaEnd Contributors，遵循 **GNU AGPL-3.0**）：
-  - 本项目复用了 MaaEnd 定义的 22 类 `autofightv13` 战斗目标检测标签体系，参考了其滑动窗口状态分析设计思路，并集成了干员技能动作帧时长数据 [`app/src/main/assets/endaxis_block_frames.json`](./app/src/main/assets/endaxis_block_frames.json)。
-  - 本源码仓库不包含、不分发任何 `.onnx` 模型权重文件；用户须自行从 MaaEnd 官方发布渠道获取并导入模型（或通过 [`tools/export_qnn_models.py`](./tools/export_qnn_models.py) 在本地转换），相关模型权重同样受 GNU AGPL-3.0 约束。
+  - 本项目在 [`models/`](./models/) 目录随库分发 MaaEnd 原版模型 `autofightv13.onnx` 及基于其静态重塑/量化转换的衍生模型（均以相同 **GNU AGPL-3.0** 协议发布，保留原始版权并在 [`models/README.md`](./models/README.md) 标明修改日期、变更内容与可复现转换脚本 [`tools/export_qnn_models.py`](./tools/export_qnn_models.py)）。
+  - 同时复用了 MaaEnd 的 22 类战斗目标检测标签体系、滑动窗口状态分析参考设计及干员动作帧数据 [`app/src/main/assets/endaxis_block_frames.json`](./app/src/main/assets/endaxis_block_frames.json)。
 - **[EndAxis](https://www.end-axis.com/)**：
   - 致谢 EndAxis 提供的社区排轴分享码格式规范，使本项目能够兼容并解析社区分享的干员技能轴。
 

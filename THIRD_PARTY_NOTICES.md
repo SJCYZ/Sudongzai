@@ -18,13 +18,12 @@ This document details upstream open-source attributions, third-party runtime SDK
 - **Project URL**: <https://github.com/MaaEnd/MaaEnd>
 - **Copyright**: Copyright (C) MaaEnd Contributors
 - **License**: [GNU Affero General Public License v3.0 (`GNU AGPL-3.0`)](https://www.gnu.org/licenses/agpl-3.0.html)
-- **Attributed Contributions & Scope**:
-  1. **22-Class YOLO11s Combat Detection Labels (`autofightv13`)**: Class label definitions and index ordering (`0..21`, from `CharacterComboActive` through `MenuOperators`) implemented in `app/src/main/java/com/endfield/combatassist/model/Detection.kt` (`DetectionLabel`).
+- **Attributed Contributions & Scope (Upstream Core Contributor — see [`CONTRIBUTORS.md`](./CONTRIBUTORS.md))**:
+  1. **Combat Detection Model & 22-Class Labels (`models/autofightv13.onnx`)**: Verbatim upstream YOLO11s combat model plus class label definitions (`0..21`, implemented in `DetectionLabel`).
   2. **Sliding-Window Combat State Analysis Design Reference**: Multi-frame temporal filtering and spatial HUD clustering design adapted in `app/src/main/java/com/endfield/combatassist/engine/DynamicScreenAnalyzer.kt`.
   3. **Operator Skill Frame Data**: Action frame duration metadata located at `app/src/main/assets/endaxis_block_frames.json` for timeline execution alignment.
-- **Model Weight Non-Distribution Clarification**:
-  > **No `.onnx` model weights are bundled or distributed in this repository.**
-  > End users download `autofightv13.onnx` (or an official MaaEnd release APK containing `assets/pi.zip`) directly from official [MaaEnd Releases](https://github.com/MaaEnd/MaaEnd/releases) and import it on-device via `ModelImporter`, or convert/quantize their local copy via `tools/export_qnn_models.py`, in compliance with **GNU AGPL-3.0**.
+- **Model Redistribution & Modification Notice (GNU AGPL-3.0 Sections 4 & 5)**:
+  > `models/autofightv13.onnx` is redistributed verbatim under **GNU AGPL-3.0**. The optimized mobile variants under `models/` (`640x320` / `640x384` `FP16` and `QNN W8A16`) were modified on `2026-12-07` by `neverclover` via [`tools/export_qnn_models.py`](./tools/export_qnn_models.py) and are conveyed under **GNU AGPL-3.0** with prominent modification notices and SHA-256 checksums in [`models/README.md`](./models/README.md).
 
 ### 1.2 EndAxis
 

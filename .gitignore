@@ -34,8 +34,9 @@ dist/
 *.so
 *.mp4
 
-# ONNX / ORT Model Weights (Not distributed in source repo; import from MaaEnd)
+# ONNX / ORT Model Weights (Track curated AGPL-3.0 models under models/ only)
 *.onnx
+!models/*.onnx
 *.onnx.data
 *.ort
 

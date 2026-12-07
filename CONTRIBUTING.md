@@ -64,8 +64,8 @@ sdk.dir=/path/to/your/Android/Sdk
 
 所有提交至本仓库的代码与资源须遵守以下合规要求：
 
-- **禁止提交 `.onnx` / `.ort` 模型权重或 `.apk` 安装包**：
-  本仓库不分发神经网络模型权重文件。模型须由用户从上游 [MaaEnd](https://github.com/MaaEnd/MaaEnd) 官方渠道获取并导入，或使用 `tools/export_qnn_models.py` 在本地转换。
+- **模型权重合规与二进制管理**：
+  - 仓库仅在 `models/` 目录维护经 AGPL-3.0 合规声明与 SHA-256 校验登记的模型文件（源自上游 [MaaEnd](https://github.com/MaaEnd/MaaEnd) 原版及通过 `tools/export_qnn_models.py` 生成的衍生模型）；任何对模型的修改或新增都须同步更新 `models/README.md` 的修改日期、说明与校验和，严禁提交来历不明的闭源权重或 `.apk` 构建产物。
 - **禁止提交任何解包或提取的官方游戏资源**：
   严禁引入从《明日方舟：终末地》客户端解包或提取的贴图、图标、字体、模型、音频或数据文件。仓库中的图标与图形资源（如 `docs/assets/logo.svg`）须为独立绘制的原创矢量图形。
 - **维护第三方开源归属声明**：
