@@ -39,6 +39,10 @@ jobs:
           "$sdkmanager" 'platforms;android-37.0' 'ndk;29.0.14206865' 'cmake;3.31.6'
       - name: Test and assemble arm64 APK
         run: bash gradlew --no-daemon :app:testDebugUnitTest :app:assembleDebug
+      - name: Verify volume-key emergency stop logic
+        run: |
+          c++ -std=c++20 -Wall -Wextra -Werror -Iapp/src/main/cpp app/src/test/cpp/emergency_stop_key_test.cpp -o "$RUNNER_TEMP/emergency-stop-key-test"
+          "$RUNNER_TEMP/emergency-stop-key-test"
       - name: Verify APK signature and prepare download
         run: |
           mkdir -p device-test

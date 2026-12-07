@@ -119,7 +119,7 @@ val buildTouchMixer by tasks.registering(Exec::class) {
     val srcFile = layout.projectDirectory.file("src/main/cpp/touch_mixer.cpp")
     val outFile = touchMixerOutDir.map { it.file("arm64-v8a/libtouch_mixer.so") }
     val ndkVer = android.ndkVersion
-    inputs.file(srcFile)
+    inputs.files(srcFile, layout.projectDirectory.file("src/main/cpp/emergency_stop_key.h"))
     outputs.file(outFile)
 
     doFirst {

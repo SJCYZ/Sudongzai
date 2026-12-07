@@ -11,6 +11,8 @@
 //   - Also watches hardware KEY_VOLUMEDOWN (ungrabbed): 3 rapid presses within 1500 ms
 //     triggers immediate safe shutdown and ungrab.
 
+#include "emergency_stop_key.h"
+
 #include <linux/input.h>
 #include <linux/uinput.h>
 #include <sys/epoll.h>
@@ -49,33 +51,6 @@ int64_t nowMs() {
     using namespace std::chrono;
     return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
 }
-
-// Use the kernel event timestamps so delayed reads cannot turn three slow presses
-// into an emergency chord. Ignore release and autorepeat events.
-class EmergencyStopKey {
-public:
-    bool observe(const input_event& ev) {
-        if (ev.type != EV_KEY || ev.code != KEY_VOLUMEDOWN || ev.value != 1) return false;
-        const int64_t timeMs = static_cast<int64_t>(ev.input_event_sec) * 1000 +
-                               ev.input_event_usec / 1000;
-        if (count_ && timeMs < lastMs_) count_ = 0;
-        lastMs_ = timeMs;
-        const int64_t oldest = times_[next_];
-        times_[next_] = timeMs;
-        next_ = (next_ + 1) % 2;
-        if (count_ < 2) {
-            ++count_;
-            return false;
-        }
-        return timeMs - oldest <= 1500;
-    }
-
-private:
-    std::array<int64_t, 2> times_{};
-    int next_ = 0;
-    int count_ = 0;
-    int64_t lastMs_ = 0;
-};
 
 inline bool testBit(const uint8_t* bits, int bit) {
     return (bits[bit / 8] & (1u << (bit % 8))) != 0;

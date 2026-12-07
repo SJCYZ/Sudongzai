@@ -191,7 +191,8 @@ private fun MainRoot(repo: ConfigRepository) {
     }
 
     val activePath = modelPath
-    val modelOk = !activePath.isNullOrBlank() && File(activePath).isFile
+    val modelFile = remember(activePath) { activePath?.let { File(it) }?.takeIf { it.isFile } }
+    val modelOk = modelFile != null
     val runBenchmark: () -> Unit = {
         if (runtime.serviceRunning) {
             Toast.makeText(context, "请先停止服务再测速", Toast.LENGTH_SHORT).show()
@@ -286,7 +287,7 @@ private fun MainRoot(repo: ConfigRepository) {
             when (selectedTab) {
                 0 -> DashboardTab(
                     config = config,
-                    modelPath = modelPath,
+                    modelFile = modelFile,
                     importMessage = importMessage,
                     importing = importing,
                     privStatus = privStatus,
@@ -371,6 +372,7 @@ private fun MainRoot(repo: ConfigRepository) {
                 1 -> StrategyTab(
                     config = config,
                     modelOk = modelOk,
+                    canBenchmark = !runtime.serviceRunning && !importing,
                     benchmarkRunning = benchmarkRunning,
                     benchmarkResults = benchmarkResults,
                     onRunBenchmark = runBenchmark,
@@ -449,7 +451,7 @@ private fun MinimalControlTopBar(
 @Composable
 private fun DashboardTab(
     config: CombatConfig,
-    modelPath: String?,
+    modelFile: File?,
     importMessage: String?,
     importing: Boolean,
     privStatus: PrivilegeStatus,
@@ -471,7 +473,14 @@ private fun DashboardTab(
     onStartAssist: () -> Unit,
     onStopAssist: () -> Unit,
 ) {
-    val modelOk = !modelPath.isNullOrBlank() && File(modelPath).isFile
+    val modelOk = modelFile != null
+    val modelDescription = remember(modelFile) {
+        modelFile?.let { file ->
+            val id = file.nameWithoutExtension.removePrefix("autofightv13-")
+            val label = if (id.length == 64) "autofightv13 · ${id.take(12)}" else file.name
+            "$label (${file.length() / (1024 * 1024)} MiB)"
+        }
+    }
 
     Column(
         modifier = Modifier
@@ -660,8 +669,8 @@ private fun DashboardTab(
                 verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
                 Text(
-                    text = if (modelOk) {
-                        "当前模型: ${File(modelPath).name} (${File(modelPath).length() / (1024 * 1024)} MB)"
+                    text = if (modelDescription != null) {
+                        "当前模型 $modelDescription"
                     } else {
                         "未导入模型（支持选择 .onnx 或从 MaaEnd APK 提取）"
                     },
@@ -775,6 +784,7 @@ private fun DashboardTab(
 private fun StrategyTab(
     config: CombatConfig,
     modelOk: Boolean,
+    canBenchmark: Boolean,
     benchmarkRunning: Boolean,
     benchmarkResults: List<OnnxDetector.BenchmarkEntry>,
     onRunBenchmark: () -> Unit,
@@ -904,6 +914,7 @@ private fun StrategyTab(
             )
             BenchmarkSection(
                 modelOk = modelOk,
+                canBenchmark = canBenchmark,
                 selectedBackend = config.inferenceBackend,
                 benchmarkRunning = benchmarkRunning,
                 benchmarkResults = benchmarkResults,
