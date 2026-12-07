@@ -23,9 +23,11 @@ jobs:
           distribution: temurin
           java-version: '17'
       - uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
       - uses: gradle/actions/setup-gradle@v4
       - name: Install project SDK and native toolchains
-        run: sdkmanager 'platforms;android-37' 'ndk;29.0.13599879' 'cmake;3.31.6'
+        run: sdkmanager --channel=3 'platforms;android-37' 'ndk;29.0.13599879' 'cmake;3.31.6'
       - name: Test and assemble arm64 APK
         run: bash gradlew --no-daemon :app:testDebugUnitTest :app:assembleDebug
       - name: Verify APK signature and prepare download

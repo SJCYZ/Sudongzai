@@ -35,6 +35,10 @@ android {
     }
 
     buildTypes {
+        debug {
+            applicationIdSuffix = ".fieldtest"
+            versionNameSuffix = "-fieldtest"
+        }
         release {
             isMinifyEnabled = false
             proguardFiles(
