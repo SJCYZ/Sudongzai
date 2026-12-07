@@ -1,0 +1,771 @@
+package com.endfield.combatassist.vision
+
+import ai.onnxruntime.OnnxTensor
+import ai.onnxruntime.OrtEnvironment
+import ai.onnxruntime.OrtEpDevice
+import ai.onnxruntime.OrtHardwareDevice
+import ai.onnxruntime.OrtProvider
+import ai.onnxruntime.OrtSession
+import ai.onnxruntime.TensorInfo
+import ai.onnxruntime.providers.NNAPIFlags
+import android.system.Os
+import com.endfield.combatassist.model.DetectionBox
+import com.endfield.combatassist.model.DetectionLabel
+import com.endfield.combatassist.model.InferenceBackend
+import java.io.File
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.nio.FloatBuffer
+import java.util.EnumSet
+
+class OnnxDetector(
+    private val nativeLibraryDir: String? = null,
+) : AutoCloseable {
+
+    data class DetectResult(
+        val boxes: List<DetectionBox>,
+        val maxRawScore: Float,
+        val capW: Int,
+        val capH: Int,
+        val errorCode: Int = 0,
+    )
+
+    data class BenchmarkEntry(
+        val backend: InferenceBackend,
+        val activeTag: String,
+        val avgMs: Float,
+        val fps: Float,
+        val error: String? = null,
+    )
+
+    private enum class CandidateEp {
+        QNN_HTP_SHMEM_STRICT,
+        QNN_HTP_STRICT,
+        QNN_HTP_HYBRID,
+        QNN_GPU_STRICT,
+        QNN_GPU_HYBRID,
+        WEBGPU_NHWC_GC,
+        WEBGPU_NHWC,
+        WEBGPU,
+        NNAPI_FP16_NO_CPU,
+        NNAPI_FP16,
+        XNNPACK,
+        CPU,
+    }
+
+    private data class QnnDevices(
+        val npu: List<OrtEpDevice> = emptyList(),
+        val gpu: List<OrtEpDevice> = emptyList(),
+        val all: List<OrtEpDevice> = emptyList(),
+    )
+
+    companion object {
+        const val INPUT_SIZE = 640
+        const val IOU_THRESHOLD = 0.45f
+        const val DODGE_MIN_CONF = 0.24f
+
+        private val qnnLock = Any()
+
+        @Volatile
+        private var qnnRegistered = false
+
+        @Volatile
+        private var qnnInitError: String? = null
+
+        private fun ensureQnnDevices(env: OrtEnvironment, nativeLibDir: String?): QnnDevices {
+            synchronized(qnnLock) {
+                if (!nativeLibDir.isNullOrBlank()) {
+                    runCatching {
+                        Os.setenv(
+                            "ADSP_LIBRARY_PATH",
+                            "$nativeLibDir;/vendor/lib64/rfsa/adsp;/vendor/dsp/cdsp;/vendor/lib/rfsa/adsp;/system/lib/rfsa/adsp;/dsp",
+                            true,
+                        )
+                    }
+                }
+
+                val existingQnn = runCatching {
+                    env.epDevices.filter { it.epName.contains("QNN", ignoreCase = true) }
+                }.getOrDefault(emptyList())
+
+                if (existingQnn.isNotEmpty()) {
+                    qnnRegistered = true
+                    qnnInitError = null
+                } else if (!qnnRegistered) {
+                    val pluginPath = nativeLibDir
+                        ?.let { File(it, "libonnxruntime_providers_qnn.so") }
+                        ?.takeIf { it.isFile }
+                        ?.absolutePath
+                        ?: "libonnxruntime_providers_qnn.so"
+                    val regRes = runCatching {
+                        env.registerExecutionProviderLibrary("QNNExecutionProvider", pluginPath)
+                    }
+                    if (regRes.isSuccess) {
+                        qnnRegistered = true
+                        qnnInitError = null
+                    } else {
+                        qnnInitError = regRes.exceptionOrNull()?.let { it.message ?: it.javaClass.simpleName }
+                    }
+                }
+            }
+
+            val all = runCatching {
+                env.epDevices.filter { it.epName.contains("QNN", ignoreCase = true) }
+            }.getOrDefault(emptyList())
+            val npu = all.filter { it.device.type == OrtHardwareDevice.OrtHardwareDeviceType.NPU }
+            val gpu = all.filter { it.device.type == OrtHardwareDevice.OrtHardwareDeviceType.GPU }
+            return QnnDevices(npu = npu, gpu = gpu, all = all)
+        }
+
+        /**
+         * Distinguishes QNN backend initialization/library failures from partial-graph op fallback
+         * so broken DSP/OpenCL setup never silently falls through to 100% CPU hybrid mode.
+         */
+        private fun isBackendSetupFailure(t: Throwable): Boolean {
+            val msg = t.message?.lowercase().orEmpty()
+            return msg.contains("setupbackend") ||
+                msg.contains("unable to load") ||
+                msg.contains("dlopen") ||
+                msg.contains("not accessible") ||
+                msg.contains("createdevice") ||
+                msg.contains("failed to initialize") ||
+                msg.contains("createunsignedpd") ||
+                msg.contains("fastrpc") ||
+                msg.contains("cdsprpc") ||
+                msg.contains("opencl")
+        }
+    }
+
+    private val env: OrtEnvironment = OrtEnvironment.getEnvironment()
+    private var session: OrtSession? = null
+    private var inputName: String = "images"
+
+    @Volatile
+    var activeBackendTag: String = "-"
+        private set
+
+    @Volatile
+    var modelInputW: Int = INPUT_SIZE
+        private set
+
+    @Volatile
+    var modelInputH: Int = INPUT_SIZE
+        private set
+
+    private var inputFloatBuffer: FloatBuffer = allocateDirectFloatBuffer(3 * INPUT_SIZE * INPUT_SIZE)
+    private var directOutputFallback: FloatBuffer? = null
+    private val letterboxMeta = FloatArray(3)
+    private val decodeStats = FloatArray(1)
+    private var lastPreparedW: Int = 0
+    private var lastPreparedH: Int = 0
+    private val lock = Any()
+
+    fun loadModel(modelPath: String, backend: InferenceBackend): Result<String> = synchronized(lock) {
+        runCatching {
+            val file = File(modelPath)
+            require(file.isFile && file.length() > 0L) { "模型文件不存在: $modelPath" }
+
+            session?.close()
+            session = null
+            activeBackendTag = "-"
+            lastPreparedW = 0
+            lastPreparedH = 0
+
+            val xnnThreads = (Runtime.getRuntime().availableProcessors() * 3 / 4).coerceIn(4, 6)
+            val available = runCatching { OrtEnvironment.getAvailableProviders() }.getOrElse { emptySet() }
+            val qnnDevices = if (backend != InferenceBackend.NNAPI && backend != InferenceBackend.CPU_XNNPACK) {
+                ensureQnnDevices(env, nativeLibraryDir)
+            } else {
+                QnnDevices()
+            }
+
+            val candidates = when (backend) {
+                InferenceBackend.AUTO -> listOf(
+                    CandidateEp.QNN_HTP_SHMEM_STRICT,
+                    CandidateEp.QNN_HTP_STRICT,
+                    CandidateEp.QNN_HTP_HYBRID,
+                    CandidateEp.WEBGPU_NHWC_GC,
+                    CandidateEp.WEBGPU_NHWC,
+                    CandidateEp.WEBGPU,
+                    CandidateEp.QNN_GPU_STRICT,
+                    CandidateEp.QNN_GPU_HYBRID,
+                    CandidateEp.NNAPI_FP16_NO_CPU,
+                    CandidateEp.NNAPI_FP16,
+                    CandidateEp.XNNPACK,
+                    CandidateEp.CPU,
+                )
+
+                InferenceBackend.QNN_HTP -> listOf(
+                    CandidateEp.QNN_HTP_SHMEM_STRICT,
+                    CandidateEp.QNN_HTP_STRICT,
+                    CandidateEp.QNN_HTP_HYBRID,
+                    CandidateEp.WEBGPU_NHWC_GC,
+                    CandidateEp.WEBGPU_NHWC,
+                    CandidateEp.XNNPACK,
+                    CandidateEp.CPU,
+                )
+
+                InferenceBackend.QNN_GPU -> listOf(
+                    CandidateEp.QNN_GPU_STRICT,
+                    CandidateEp.QNN_GPU_HYBRID,
+                    CandidateEp.WEBGPU_NHWC_GC,
+                    CandidateEp.WEBGPU_NHWC,
+                    CandidateEp.XNNPACK,
+                    CandidateEp.CPU,
+                )
+
+                InferenceBackend.WEBGPU -> listOf(
+                    CandidateEp.WEBGPU_NHWC_GC,
+                    CandidateEp.WEBGPU_NHWC,
+                    CandidateEp.WEBGPU,
+                    CandidateEp.QNN_HTP_SHMEM_STRICT,
+                    CandidateEp.QNN_HTP_STRICT,
+                    CandidateEp.QNN_GPU_STRICT,
+                    CandidateEp.NNAPI_FP16_NO_CPU,
+                    CandidateEp.XNNPACK,
+                    CandidateEp.CPU,
+                )
+
+                InferenceBackend.NNAPI -> listOf(
+                    CandidateEp.NNAPI_FP16_NO_CPU,
+                    CandidateEp.NNAPI_FP16,
+                    CandidateEp.XNNPACK,
+                    CandidateEp.CPU,
+                )
+
+                InferenceBackend.CPU_XNNPACK -> listOf(
+                    CandidateEp.XNNPACK,
+                    CandidateEp.CPU,
+                )
+            }
+
+            var lastErr: Throwable? = null
+            var htpSetupFailed = false
+            var gpuSetupFailed = false
+            for (ep in candidates) {
+                if (ep == CandidateEp.QNN_HTP_HYBRID && htpSetupFailed) continue
+                if (ep == CandidateEp.QNN_GPU_HYBRID && gpuSetupFailed) continue
+                if (!isProviderAvailable(ep, available, qnnDevices)) continue
+                var opts: OrtSession.SessionOptions? = null
+                var created: OrtSession? = null
+                try {
+                    val (builtOpts, tag) = buildSessionOptions(ep, xnnThreads, available, qnnDevices)
+                    opts = builtOpts
+                    created = env.createSession(file.absolutePath, builtOpts)
+                    val inName = created.inputNames.firstOrNull() ?: "images"
+                    val (inW, inH) = resolveInputSize(created, inName)
+                    val warmBuf = ensureInputBufferCapacity(inW, inH)
+                    warmupSession(created, inName, warmBuf, inW, inH, frames = 1)
+
+                    session = created
+                    created = null
+                    inputName = inName
+                    modelInputW = inW
+                    modelInputH = inH
+                    activeBackendTag = tag
+                    lastPreparedW = 0
+                    lastPreparedH = 0
+                    return@runCatching tag
+                } catch (t: Throwable) {
+                    lastErr = t
+                    if (ep == CandidateEp.QNN_HTP_STRICT) {
+                        htpSetupFailed = isBackendSetupFailure(t)
+                    }
+                    if (ep == CandidateEp.QNN_GPU_STRICT) {
+                        gpuSetupFailed = isBackendSetupFailure(t)
+                    }
+                    runCatching { created?.close() }
+                } finally {
+                    runCatching { opts?.close() }
+                }
+            }
+            throw lastErr ?: IllegalStateException("没有可用的推理执行器")
+        }
+    }
+
+    fun isLoaded(): Boolean = session != null
+
+    /**
+     * Converts a locked ImageReader RGBA frame into the reusable NCHW FloatBuffer.
+     * Callers may close Image and release capture locks immediately after this returns.
+     */
+    fun prepareFromRgba(
+        rgbaBuffer: ByteBuffer,
+        width: Int,
+        height: Int,
+        rowStride: Int,
+        pixelStride: Int,
+    ): Int = synchronized(lock) {
+        if (session == null) return -100
+        rgbaBuffer.rewind()
+        inputFloatBuffer.clear()
+        val fillPadding = width != lastPreparedW || height != lastPreparedH
+
+        NativeVision.nativeRgbaToYoloTensor(
+            rgbaBuffer = rgbaBuffer,
+            width = width,
+            height = height,
+            rowStride = rowStride,
+            pixelStride = pixelStride,
+            outNchwBuffer = inputFloatBuffer,
+            targetW = modelInputW,
+            targetH = modelInputH,
+            fillPadding = fillPadding,
+            outLetterboxMeta = letterboxMeta,
+        )
+        if (letterboxMeta[0] <= 0f) {
+            lastPreparedW = 0
+            lastPreparedH = 0
+            return letterboxMeta[0].toInt().takeIf { it != 0 } ?: -1
+        }
+        lastPreparedW = width
+        lastPreparedH = height
+        return 0
+    }
+
+    fun runPrepared(srcW: Int, srcH: Int, confThreshold: Float): DetectResult = synchronized(lock) {
+        val activeSession = session ?: return DetectResult(emptyList(), 0f, srcW, srcH, errorCode = -100)
+        if (letterboxMeta[0] <= 0f) {
+            val code = letterboxMeta[0].toInt().takeIf { it != 0 } ?: -1
+            return DetectResult(emptyList(), 0f, srcW, srcH, errorCode = code)
+        }
+        inputFloatBuffer.rewind()
+
+        val inputShape = longArrayOf(1L, 3L, modelInputH.toLong(), modelInputW.toLong())
+        OnnxTensor.createTensor(env, inputFloatBuffer, inputShape).use { tensor ->
+            activeSession.run(mapOf(inputName to tensor)).use { results ->
+                val outTensor = results[0] as? OnnxTensor
+                    ?: return DetectResult(emptyList(), 0f, srcW, srcH, errorCode = -101)
+                val shape = outTensor.info.shape
+                if (shape.size != 3 || shape[0] != 1L || shape[1] < 5L || shape[2] <= 0L) {
+                    return DetectResult(emptyList(), 0f, srcW, srcH, errorCode = -101)
+                }
+                val numClasses = (shape[1] - 4L).toInt()
+                val numAnchors = shape[2].toInt()
+                val rawBuf = outTensor.floatBuffer
+                val directBuf = ensureDirectFloatBuffer(rawBuf, shape[1].toInt() * numAnchors)
+
+                decodeStats[0] = 0f
+                val decodeThreshold = minOf(confThreshold, DODGE_MIN_CONF)
+                val packed = NativeVision.nativeDecodeYolo11(
+                    outputBuffer = directBuf,
+                    numClasses = numClasses,
+                    numAnchors = numAnchors,
+                    confThreshold = decodeThreshold,
+                    iouThreshold = IOU_THRESHOLD,
+                    scale = letterboxMeta[0],
+                    padLeft = letterboxMeta[1],
+                    padTop = letterboxMeta[2],
+                    srcW = srcW,
+                    srcH = srcH,
+                    outStats = decodeStats,
+                )
+
+                val stat = decodeStats[0]
+                if (stat < 0f) {
+                    return DetectResult(emptyList(), 0f, srcW, srcH, errorCode = stat.toInt())
+                }
+
+                val count = packed.size / 6
+                val boxes = ArrayList<DetectionBox>(count)
+                for (i in 0 until count) {
+                    val base = i * 6
+                    val label = DetectionLabel.fromIndex(packed[base].toInt()) ?: continue
+                    val score = packed[base + 1]
+                    val minRequired = when (label) {
+                        DetectionLabel.ENEMY_ATTACK_GROUND_DODGE -> minOf(confThreshold, 0.24f)
+                        DetectionLabel.ENEMY_DODGE -> minOf(confThreshold, 0.26f)
+                        DetectionLabel.ENEMY_ATTACK_GROUND_CHARGING,
+                        DetectionLabel.ENEMY_ACCUMULATING_POWER -> minOf(confThreshold, 0.28f)
+                        else -> confThreshold
+                    }
+                    if (score < minRequired) continue
+                    boxes.add(
+                        DetectionBox(
+                            label = label,
+                            score = score,
+                            nx1 = packed[base + 2],
+                            ny1 = packed[base + 3],
+                            nx2 = packed[base + 4],
+                            ny2 = packed[base + 5],
+                        )
+                    )
+                }
+                return DetectResult(boxes, stat, srcW, srcH, errorCode = 0)
+            }
+        }
+    }
+
+    fun detectFromRgba(
+        rgbaBuffer: ByteBuffer,
+        width: Int,
+        height: Int,
+        rowStride: Int,
+        pixelStride: Int,
+        confThreshold: Float,
+    ): DetectResult = synchronized(lock) {
+        val err = prepareFromRgba(rgbaBuffer, width, height, rowStride, pixelStride)
+        if (err != 0) {
+            return DetectResult(emptyList(), 0f, width, height, errorCode = err)
+        }
+        return runPrepared(width, height, confThreshold)
+    }
+
+    /**
+     * Benchmarks Hexagon QNN HTP, Adreno QNN GPU, WebGPU, NNAPI (FP16), and CPU XNNPACK independently
+     * without cross-EP fallback so the user can compare true hardware latency and pick the fastest backend.
+     */
+    fun benchmarkAll(modelPath: String): List<BenchmarkEntry> = synchronized(lock) {
+        val file = File(modelPath)
+        require(file.isFile && file.length() > 0L) { "模型文件不存在: $modelPath" }
+
+        val xnnThreads = (Runtime.getRuntime().availableProcessors() * 3 / 4).coerceIn(4, 6)
+        val available = runCatching { OrtEnvironment.getAvailableProviders() }.getOrElse { emptySet() }
+        val qnnDevices = ensureQnnDevices(env, nativeLibraryDir)
+
+        val targets = listOf(
+            InferenceBackend.QNN_HTP to listOf(
+                CandidateEp.QNN_HTP_SHMEM_STRICT,
+                CandidateEp.QNN_HTP_STRICT,
+                CandidateEp.QNN_HTP_HYBRID,
+            ),
+            InferenceBackend.QNN_GPU to listOf(
+                CandidateEp.QNN_GPU_STRICT,
+                CandidateEp.QNN_GPU_HYBRID,
+            ),
+            InferenceBackend.WEBGPU to listOf(
+                CandidateEp.WEBGPU_NHWC_GC,
+                CandidateEp.WEBGPU_NHWC,
+                CandidateEp.WEBGPU,
+            ),
+            InferenceBackend.NNAPI to listOf(CandidateEp.NNAPI_FP16_NO_CPU),
+            InferenceBackend.CPU_XNNPACK to listOf(CandidateEp.XNNPACK),
+        )
+
+        val entries = ArrayList<BenchmarkEntry>(targets.size)
+        for ((backend, chain) in targets) {
+            entries.add(benchmarkChain(file.absolutePath, backend, chain, xnnThreads, available, qnnDevices))
+        }
+        return entries.sortedWith(compareBy<BenchmarkEntry> { it.error != null }.thenBy { it.avgMs })
+    }
+
+    private fun benchmarkChain(
+        modelPath: String,
+        backend: InferenceBackend,
+        chain: List<CandidateEp>,
+        xnnThreads: Int,
+        available: Set<OrtProvider>,
+        qnnDevices: QnnDevices,
+    ): BenchmarkEntry {
+        var lastError: String? = null
+        var htpSetupFailed = false
+        var gpuSetupFailed = false
+        for (ep in chain) {
+            if (ep == CandidateEp.QNN_HTP_HYBRID && htpSetupFailed) continue
+            if (ep == CandidateEp.QNN_GPU_HYBRID && gpuSetupFailed) continue
+            if (!isProviderAvailable(ep, available, qnnDevices)) {
+                lastError = when (ep) {
+                    CandidateEp.QNN_HTP_SHMEM_STRICT,
+                    CandidateEp.QNN_HTP_STRICT,
+                    CandidateEp.QNN_HTP_HYBRID,
+                    CandidateEp.QNN_GPU_STRICT,
+                    CandidateEp.QNN_GPU_HYBRID -> qnnInitError ?: "${backend.label} 当前设备不可用"
+                    else -> "${ep.name} 当前设备不可用"
+                }
+                continue
+            }
+            var opts: OrtSession.SessionOptions? = null
+            var tempSession: OrtSession? = null
+            try {
+                val (builtOpts, tag) = buildSessionOptions(ep, xnnThreads, available, qnnDevices)
+                opts = builtOpts
+                tempSession = env.createSession(modelPath, builtOpts)
+                val inName = tempSession.inputNames.firstOrNull() ?: "images"
+                val (inW, inH) = resolveInputSize(tempSession, inName)
+                val benchBuf = allocateDirectFloatBuffer(3 * inW * inH)
+
+                warmupSession(tempSession, inName, benchBuf, inW, inH, frames = 3)
+                val timedFrames = 6
+                val inputShape = longArrayOf(1L, 3L, inH.toLong(), inW.toLong())
+                val t0 = System.nanoTime()
+                for (i in 0 until timedFrames) {
+                    benchBuf.rewind()
+                    OnnxTensor.createTensor(env, benchBuf, inputShape).use { tensor ->
+                        tempSession.run(mapOf(inName to tensor)).use { }
+                    }
+                }
+                val avgMs = ((System.nanoTime() - t0) / 1_000_000.0f) / timedFrames
+                val fps = if (avgMs > 0.1f) 1000f / avgMs else 0f
+                return BenchmarkEntry(backend, tag, avgMs, fps, error = null)
+            } catch (t: Throwable) {
+                lastError = t.message ?: t.javaClass.simpleName
+                if (ep == CandidateEp.QNN_HTP_STRICT) {
+                    htpSetupFailed = isBackendSetupFailure(t)
+                }
+                if (ep == CandidateEp.QNN_GPU_STRICT) {
+                    gpuSetupFailed = isBackendSetupFailure(t)
+                }
+            } finally {
+                runCatching { tempSession?.close() }
+                runCatching { opts?.close() }
+            }
+        }
+        return BenchmarkEntry(
+            backend = backend,
+            activeTag = "失败",
+            avgMs = Float.MAX_VALUE,
+            fps = 0f,
+            error = lastError ?: "初始化失败",
+        )
+    }
+
+    private fun isProviderAvailable(
+        ep: CandidateEp,
+        available: Set<OrtProvider>,
+        qnnDevices: QnnDevices,
+    ): Boolean = when (ep) {
+        CandidateEp.QNN_HTP_SHMEM_STRICT,
+        CandidateEp.QNN_HTP_STRICT,
+        CandidateEp.QNN_HTP_HYBRID -> qnnDevices.npu.isNotEmpty() || qnnDevices.all.isNotEmpty()
+        CandidateEp.QNN_GPU_STRICT,
+        CandidateEp.QNN_GPU_HYBRID -> nativeLibraryDir?.let { File(it, "libQnnGpu.so").isFile } == true &&
+            (qnnDevices.gpu.isNotEmpty() || qnnDevices.all.isNotEmpty() || available.contains(OrtProvider.QNN))
+        CandidateEp.WEBGPU_NHWC_GC,
+        CandidateEp.WEBGPU_NHWC,
+        CandidateEp.WEBGPU -> available.isEmpty() || available.contains(OrtProvider.WEBGPU)
+        CandidateEp.NNAPI_FP16_NO_CPU,
+        CandidateEp.NNAPI_FP16 -> available.isEmpty() || available.contains(OrtProvider.NNAPI)
+        CandidateEp.XNNPACK -> available.isEmpty() || available.contains(OrtProvider.XNNPACK)
+        CandidateEp.CPU -> true
+    }
+
+    private fun buildSessionOptions(
+        ep: CandidateEp,
+        xnnThreads: Int,
+        available: Set<OrtProvider>,
+        qnnDevices: QnnDevices,
+    ): Pair<OrtSession.SessionOptions, String> {
+        val opts = OrtSession.SessionOptions()
+        try {
+            opts.setExecutionMode(OrtSession.SessionOptions.ExecutionMode.SEQUENTIAL)
+            opts.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+            runCatching { opts.addConfigEntry("session.intra_op.allow_spinning", "0") }
+            runCatching { opts.addConfigEntry("session.inter_op.allow_spinning", "0") }
+
+            val tag = when (ep) {
+                CandidateEp.QNN_HTP_SHMEM_STRICT,
+                CandidateEp.QNN_HTP_STRICT,
+                CandidateEp.QNN_HTP_HYBRID -> {
+                    val targetDevices = qnnDevices.npu.ifEmpty {
+                        qnnDevices.all.filter { it.device.type != OrtHardwareDevice.OrtHardwareDeviceType.CPU }
+                            .ifEmpty { qnnDevices.all }
+                    }
+                    require(targetDevices.isNotEmpty()) { "未发现可用的 QNN HTP 设备" }
+                    val selected = targetDevices.take(1)
+                    val preset = selected.first().epOptions
+                    val qnnOpts = HashMap<String, String>()
+                    if (!preset.containsKey("backend_type") && !preset.containsKey("backend_path")) {
+                        val htpSo = nativeLibraryDir
+                            ?.let { File(it, "libQnnHtp.so") }
+                            ?.takeIf { it.isFile }
+                        if (htpSo != null) {
+                            qnnOpts["backend_path"] = htpSo.absolutePath
+                        } else {
+                            qnnOpts["backend_type"] = "htp"
+                        }
+                    }
+                    qnnOpts["htp_performance_mode"] = "burst"
+                    qnnOpts["qnn_context_priority"] = "high"
+                    qnnOpts["enable_htp_fp16_precision"] = "1"
+                    qnnOpts["htp_graph_finalization_optimization_mode"] =
+                        if (ep == CandidateEp.QNN_HTP_SHMEM_STRICT) "3" else "2"
+                    if (ep == CandidateEp.QNN_HTP_SHMEM_STRICT) {
+                        qnnOpts["enable_htp_shared_memory_allocator"] = "1"
+                    }
+                    opts.addExecutionProvider(selected, qnnOpts)
+                    if (ep != CandidateEp.QNN_HTP_HYBRID) {
+                        opts.addConfigEntry("session.disable_cpu_ep_fallback", "1")
+                        opts.setIntraOpNumThreads(1)
+                    } else {
+                        opts.setIntraOpNumThreads(2)
+                    }
+                    opts.setInterOpNumThreads(1)
+                    when (ep) {
+                        CandidateEp.QNN_HTP_SHMEM_STRICT -> "Hexagon-HTP-ZeroCopy"
+                        CandidateEp.QNN_HTP_STRICT -> "Hexagon-HTP"
+                        else -> "Hexagon-HTP*"
+                    }
+                }
+
+                CandidateEp.QNN_GPU_STRICT,
+                CandidateEp.QNN_GPU_HYBRID -> {
+                    val gpuSo = nativeLibraryDir
+                        ?.let { File(it, "libQnnGpu.so") }
+                        ?.takeIf { it.isFile }
+                        ?: error("未找到 libQnnGpu.so")
+                    val gpuOpts = HashMap<String, String>()
+                    when {
+                        qnnDevices.gpu.isNotEmpty() -> {
+                            val selected = qnnDevices.gpu.take(1)
+                            val preset = selected.first().epOptions
+                            if (!preset.containsKey("backend_type") && !preset.containsKey("backend_path")) {
+                                gpuOpts["backend_path"] = gpuSo.absolutePath
+                            }
+                            opts.addExecutionProvider(selected, gpuOpts)
+                        }
+                        qnnDevices.all.isNotEmpty() && !qnnDevices.all.first().epOptions.containsKey("backend_type") -> {
+                            gpuOpts["backend_path"] = gpuSo.absolutePath
+                            opts.addExecutionProvider(qnnDevices.all.take(1), gpuOpts)
+                        }
+                        else -> {
+                            gpuOpts["backend_path"] = gpuSo.absolutePath
+                            opts.addQnn(gpuOpts)
+                        }
+                    }
+                    if (ep == CandidateEp.QNN_GPU_STRICT) {
+                        opts.addConfigEntry("session.disable_cpu_ep_fallback", "1")
+                        opts.setIntraOpNumThreads(1)
+                    } else {
+                        opts.setIntraOpNumThreads(2)
+                    }
+                    opts.setInterOpNumThreads(1)
+                    if (ep == CandidateEp.QNN_GPU_STRICT) "Adreno-QNN" else "Adreno-QNN*"
+                }
+
+                CandidateEp.WEBGPU_NHWC_GC -> {
+                    opts.setIntraOpNumThreads(1)
+                    opts.setInterOpNumThreads(1)
+                    opts.addWebGPU(
+                        mapOf(
+                            "preferredLayout" to "NHWC",
+                            "enableGraphCapture" to "1",
+                            "storageBufferCacheMode" to "bucket",
+                        )
+                    )
+                    "WebGPU-NHWC+GC"
+                }
+
+                CandidateEp.WEBGPU_NHWC -> {
+                    opts.setIntraOpNumThreads(1)
+                    opts.setInterOpNumThreads(1)
+                    opts.addWebGPU(
+                        mapOf(
+                            "preferredLayout" to "NHWC",
+                            "storageBufferCacheMode" to "bucket",
+                        )
+                    )
+                    "WebGPU-NHWC"
+                }
+
+                CandidateEp.WEBGPU -> {
+                    opts.setIntraOpNumThreads(1)
+                    opts.setInterOpNumThreads(1)
+                    opts.addWebGPU(emptyMap())
+                    "WebGPU"
+                }
+
+                CandidateEp.NNAPI_FP16_NO_CPU -> {
+                    opts.setIntraOpNumThreads(1)
+                    opts.setInterOpNumThreads(1)
+                    opts.addNnapi(EnumSet.of(NNAPIFlags.USE_FP16, NNAPIFlags.CPU_DISABLED))
+                    "NNAPI-FP16"
+                }
+
+                CandidateEp.NNAPI_FP16 -> {
+                    opts.setIntraOpNumThreads(1)
+                    opts.setInterOpNumThreads(1)
+                    opts.addNnapi(EnumSet.of(NNAPIFlags.USE_FP16))
+                    if (available.isEmpty() || available.contains(OrtProvider.XNNPACK)) {
+                        runCatching { opts.addXnnpack(mapOf("intra_op_num_threads" to xnnThreads.toString())) }
+                    }
+                    "NNAPI-FP16*"
+                }
+
+                CandidateEp.XNNPACK -> {
+                    opts.setIntraOpNumThreads(1)
+                    opts.setInterOpNumThreads(1)
+                    opts.addXnnpack(mapOf("intra_op_num_threads" to xnnThreads.toString()))
+                    "XNN-${xnnThreads}T"
+                }
+
+                CandidateEp.CPU -> {
+                    opts.setIntraOpNumThreads(xnnThreads)
+                    opts.setInterOpNumThreads(1)
+                    "CPU-${xnnThreads}T"
+                }
+            }
+            return opts to tag
+        } catch (t: Throwable) {
+            runCatching { opts.close() }
+            throw t
+        }
+    }
+
+    private fun resolveInputSize(sess: OrtSession, inName: String): Pair<Int, Int> {
+        val info = sess.inputInfo[inName]?.info as? TensorInfo
+        val shape = info?.shape
+        if (shape != null && shape.size == 4) {
+            val h = shape[2].toInt()
+            val w = shape[3].toInt()
+            if (w in 128..1920 && h in 128..1920) {
+                return w to h
+            }
+        }
+        return INPUT_SIZE to INPUT_SIZE
+    }
+
+    private fun warmupSession(
+        sess: OrtSession,
+        inName: String,
+        buf: FloatBuffer,
+        inW: Int,
+        inH: Int,
+        frames: Int,
+    ) {
+        val inputShape = longArrayOf(1L, 3L, inH.toLong(), inW.toLong())
+        for (i in 0 until frames) {
+            buf.rewind()
+            OnnxTensor.createTensor(env, buf, inputShape).use { tensor ->
+                sess.run(mapOf(inName to tensor)).use { }
+            }
+        }
+    }
+
+    private fun ensureInputBufferCapacity(inW: Int, inH: Int): FloatBuffer {
+        val requiredFloats = 3 * inW * inH
+        if (inputFloatBuffer.capacity() != requiredFloats) {
+            inputFloatBuffer = allocateDirectFloatBuffer(requiredFloats)
+        }
+        inputFloatBuffer.clear()
+        return inputFloatBuffer
+    }
+
+    private fun allocateDirectFloatBuffer(floatCount: Int): FloatBuffer = ByteBuffer
+        .allocateDirect(floatCount * Float.SIZE_BYTES)
+        .order(ByteOrder.nativeOrder())
+        .asFloatBuffer()
+
+    private fun ensureDirectFloatBuffer(src: FloatBuffer, floatCount: Int): FloatBuffer {
+        if (src.isDirect) {
+            src.rewind()
+            return src
+        }
+        val existing = directOutputFallback
+        val buf = if (existing != null && existing.capacity() >= floatCount) {
+            existing
+        } else {
+            allocateDirectFloatBuffer(floatCount).also { directOutputFallback = it }
+        }
+        buf.clear()
+        src.rewind()
+        buf.put(src)
+        buf.rewind()
+        return buf
+    }
+
+    override fun close() = synchronized(lock) {
+        runCatching { session?.close() }
+        session = null
+        activeBackendTag = "-"
+    }
+}

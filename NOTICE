@@ -1,0 +1,104 @@
+速冻仔 (Sudongzai)
+Endfield On-Device Combat Assist for Android
+Repository: https://github.com/neverclover/Sudongzai
+Version: v0.3.1
+Android Package ID: com.endfield.combatassist
+
+Copyright (C) 2026 neverclover
+
+This program is free software: you can redistribute it and/or modify it under
+the terms of the GNU Affero General Public License as published by the Free
+Software Foundation, either version 3 of the License, or (at your option) any
+later version.
+
+This program is distributed in the hope that it will be useful, but WITHOUT ANY
+WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A
+PARTICULAR PURPOSE. See the GNU Affero General Public License in the LICENSE
+file for more details.
+
+================================================================================
+1. UPSTREAM OPEN-SOURCE ATTRIBUTION (开源上游致谢与归属声明)
+================================================================================
+
+* MaaEnd (https://github.com/MaaEnd/MaaEnd)
+  Copyright (C) MaaEnd Contributors
+  License: GNU Affero General Public License v3.0 (GNU AGPL-3.0)
+
+  Sudongzai acknowledges and attributes the MaaEnd open-source project for:
+    1) The 22-class YOLO11s combat detection labels (`autofightv13`, class
+       indices 0..21 mapped in `DetectionLabel`);
+    2) Sliding-window combat HUD and state analysis design reference reflected
+       in `DynamicScreenAnalyzer.kt`;
+    3) Operator skill animation frame duration data packaged at
+       `app/src/main/assets/endaxis_block_frames.json`.
+
+  Model Weight Non-Distribution Notice:
+  No `.onnx` neural network model weights are bundled or distributed in this
+  source repository. Users obtain and import `autofightv13.onnx` directly from
+  official MaaEnd releases (or locally convert/quantize their copy via
+  `tools/export_qnn_models.py`) under the terms of GNU AGPL-3.0.
+
+* EndAxis (https://www.end-axis.com/)
+  Sudongzai credits EndAxis for its community combat rotation timeline
+  share-code format specification, supported via clean-room format compatibility
+  in `EndAxisTimeline.kt`.
+
+================================================================================
+2. THIRD-PARTY SDKS & LIBRARIES (第三方 SDK 与开源组件声明)
+================================================================================
+
+This application links against or resolves at build time the following third-
+party software components (see `THIRD_PARTY_NOTICES.md` for full license details
+and Maven coordinates):
+
+* Microsoft ONNX Runtime for Android (`com.microsoft.onnxruntime:onnxruntime-android`)
+  Copyright (C) Microsoft Corporation — Licensed under the MIT License.
+
+* Qualcomm(R) AI Engine Direct (QNN) Runtime & ONNX Runtime QNN Execution Provider
+  (`com.qualcomm.qti:qnn-runtime`, `com.qualcomm.qti:onnxruntime-android-qnn`)
+  Copyright (C) Qualcomm Technologies, Inc. and/or its affiliated companies —
+  Governed by the Qualcomm(R) AI Engine Direct SDK Maven Terms. Resolved
+  dynamically from Maven Central at build time; not redistributed in this
+  source repository.
+
+* Shizuku (`dev.rikka.shizuku:api`, `dev.rikka.shizuku:provider`)
+  Copyright (C) RikkaApps — Licensed under the Apache License, Version 2.0.
+
+* libsu (`com.github.topjohnwu.libsu:core`)
+  Copyright (C) John "topjohnwu" Wu — Licensed under the Apache License, Version 2.0.
+
+* AndroidX, Jetpack Compose & Material 3 Libraries (`androidx.*`)
+  Copyright (C) The Android Open Source Project / Google LLC — Licensed under
+  the Apache License, Version 2.0.
+
+* Kotlin Standard Library, Coroutines & Kotlinx Serialization (`org.jetbrains.*`)
+  Copyright (C) JetBrains s.r.o. and Kotlin Programming Language contributors —
+  Licensed under the Apache License, Version 2.0.
+
+================================================================================
+3. GAME IP & TRADEMARK DISCLAIMER (游戏知识产权与免责声明)
+================================================================================
+
+* 《明日方舟：终末地》(Arknights: Endfield), 伊冯 (Yvonne), 速冻仔, and all
+  related names, characters, settings, and marks are trademarks and copyrighted
+  intellectual property of 上海鹰角网络科技有限公司 (Hypergryph) and/or
+  GRYPHLINE.
+
+* Independent Non-Commercial Project:
+  速冻仔 (Sudongzai) is an independent, non-commercial open-source technical
+  project exploring on-device computer vision and Linux multi-touch input
+  subsystem fusion on Android. This project is NOT affiliated with, endorsed by,
+  sponsored by, or officially approved by Hypergryph or GRYPHLINE.
+
+* Zero Extracted Game Assets:
+  No extracted, unpacked, or decrypted official game textures, icons, models, or
+  audio assets are distributed in this repository. The project logo
+  (`docs/assets/logo.svg`) is an independently drawn vector icon.
+
+* Responsible Use Notice:
+  This software operates solely on visual screen frames and system-level touch
+  events without reading, writing, patching, or hooking any game process memory
+  or network traffic. Nonetheless, automated input assistance may conflict with
+  game Terms of Service. This project is provided strictly for personal
+  technical study and accessibility research; users assume full responsibility
+  for how they choose to use this software.

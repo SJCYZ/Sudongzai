@@ -1,0 +1,180 @@
+import org.jetbrains.kotlin.gradle.dsl.JvmTarget
+import java.io.File
+import java.util.Properties
+
+plugins {
+    alias(libs.plugins.android.application)
+    alias(libs.plugins.kotlin.compose)
+    alias(libs.plugins.kotlin.serialization)
+}
+
+val touchMixerOutDir = layout.buildDirectory.dir("generated/touchMixerJniLibs")
+
+android {
+    namespace = "com.endfield.combatassist"
+    compileSdk = 37
+    ndkVersion = "29.0.13599879"
+
+    defaultConfig {
+        applicationId = "com.endfield.combatassist"
+        minSdk = 29
+        targetSdk = 36
+        versionCode = 8
+        versionName = "0.3.1"
+
+        ndk {
+            abiFilters += listOf("arm64-v8a")
+        }
+
+        externalNativeBuild {
+            cmake {
+                arguments += listOf("-DANDROID_STL=c++_shared")
+                cppFlags += listOf("-O2", "-std=c++20")
+            }
+        }
+    }
+
+    buildTypes {
+        release {
+            isMinifyEnabled = false
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro",
+            )
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+
+    buildFeatures {
+        compose = true
+        buildConfig = true
+        aidl = true
+    }
+
+    testOptions {
+        unitTests.isReturnDefaultValues = true
+    }
+
+    externalNativeBuild {
+        cmake {
+            path = file("src/main/cpp/CMakeLists.txt")
+            version = "3.31.6"
+        }
+    }
+
+    packaging {
+        jniLibs {
+            // Must extract libtouch_mixer.so to nativeLibraryDir with +x so su can exec it directly,
+            // and extract QNN HTP / Skel libs so FastRPC DSP driver can locate them via ADSP_LIBRARY_PATH.
+            useLegacyPackaging = true
+            pickFirsts += setOf("**/libc++_shared.so")
+        }
+    }
+
+    sourceSets {
+        getByName("main") {
+            jniLibs.directories.add(touchMixerOutDir.get().asFile.absolutePath)
+        }
+    }
+}
+
+kotlin {
+    compilerOptions {
+        jvmTarget.set(JvmTarget.JVM_17)
+    }
+}
+
+fun resolveHostPrebuilt(): String {
+    val osName = System.getProperty("os.name").lowercase()
+    val osArch = System.getProperty("os.arch").lowercase()
+    return when {
+        osName.contains("win") -> "windows-x86_64"
+        osName.contains("mac") -> if (osArch.contains("aarch64") || osArch.contains("arm64")) "darwin-arm64" else "darwin-x86_64"
+        else -> "linux-x86_64"
+    }
+}
+
+fun resolveSdkDir(): File {
+    val localPropsFile = rootProject.file("local.properties")
+    if (localPropsFile.isFile) {
+        val props = Properties()
+        localPropsFile.inputStream().use { props.load(it) }
+        val dir = props.getProperty("sdk.dir")
+        if (!dir.isNullOrBlank()) return File(dir)
+    }
+    val envHome = System.getenv("ANDROID_HOME") ?: System.getenv("ANDROID_SDK_ROOT")
+    require(!envHome.isNullOrBlank()) { "Android SDK directory not found in local.properties or ANDROID_HOME" }
+    return File(envHome)
+}
+
+val buildTouchMixer by tasks.registering(Exec::class) {
+    val srcFile = layout.projectDirectory.file("src/main/cpp/touch_mixer.cpp")
+    val outFile = touchMixerOutDir.map { it.file("arm64-v8a/libtouch_mixer.so") }
+    val ndkVer = android.ndkVersion
+    inputs.file(srcFile)
+    outputs.file(outFile)
+
+    doFirst {
+        val sdkDir = resolveSdkDir()
+        val ndkDir = File(sdkDir, "ndk/$ndkVer")
+        val clangName = if (System.getProperty("os.name").lowercase().contains("win")) "clang++.exe" else "clang++"
+        val clang = File(ndkDir, "toolchains/llvm/prebuilt/${resolveHostPrebuilt()}/bin/$clangName")
+        require(clang.isFile) { "NDK clang++ not found at: ${clang.absolutePath}" }
+
+        val targetFile = outFile.get().asFile
+        targetFile.parentFile.mkdirs()
+
+        commandLine(
+            clang.absolutePath,
+            "--target=aarch64-linux-android29",
+            "-O2",
+            "-std=c++20",
+            "-fPIE",
+            "-pie",
+            "-static-libstdc++",
+            "-Wall",
+            "-Wextra",
+            srcFile.asFile.absolutePath,
+            "-o",
+            targetFile.absolutePath,
+        )
+    }
+}
+
+tasks.named("preBuild") {
+    dependsOn(buildTouchMixer)
+}
+
+tasks.matching { it.name == "mergeDebugJniLibFolders" || it.name == "mergeReleaseJniLibFolders" }.configureEach {
+    dependsOn(buildTouchMixer)
+}
+
+dependencies {
+    implementation(libs.androidx.core.ktx)
+    implementation(libs.androidx.lifecycle.runtime.ktx)
+    implementation(libs.androidx.lifecycle.runtime.compose)
+    implementation(libs.androidx.lifecycle.service)
+    implementation(libs.androidx.activity.compose)
+    implementation(platform(libs.androidx.compose.bom))
+    implementation(libs.androidx.ui)
+    implementation(libs.androidx.ui.graphics)
+    implementation(libs.androidx.ui.tooling.preview)
+    implementation(libs.androidx.material3)
+    implementation(libs.androidx.material.icons.extended)
+    implementation(libs.androidx.datastore.preferences)
+    implementation(libs.kotlinx.serialization.json)
+    implementation(libs.onnxruntime.android)
+    implementation(libs.onnxruntime.android.qnn)
+    implementation(libs.qnn.runtime)
+    implementation(libs.shizuku.api)
+    implementation(libs.shizuku.provider)
+    implementation(libs.libsu.core)
+
+    testImplementation(libs.junit)
+    testImplementation(libs.kotlinx.coroutines.test)
+    debugImplementation(libs.androidx.ui.tooling)
+}

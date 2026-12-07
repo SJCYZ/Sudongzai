@@ -1,0 +1,371 @@
+package com.endfield.combatassist.ui
+
+import android.annotation.SuppressLint
+import android.content.Context
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.DashPathEffect
+import android.graphics.Paint
+import android.os.Build
+import android.view.MotionEvent
+import android.view.Surface
+import android.view.View
+import android.view.WindowManager
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
+import com.endfield.combatassist.input.RootTouchMixerBackend
+import com.endfield.combatassist.input.ShizukuTouchBackend
+import com.endfield.combatassist.input.TouchBackend
+import com.endfield.combatassist.model.InputBackendType
+import com.endfield.combatassist.service.AssistRuntimeBus
+import com.endfield.combatassist.ui.theme.CardShape
+import com.endfield.combatassist.ui.theme.ControlShape
+import com.endfield.combatassist.ui.theme.MetricItem
+import com.endfield.combatassist.ui.theme.SectionCard
+import com.endfield.combatassist.ui.theme.UiColors
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+
+@Composable
+fun TouchTestPadScreen(
+    selectedBackend: InputBackendType,
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+
+    var standaloneBackend by remember { mutableStateOf<TouchBackend?>(null) }
+    var backendStatus by remember { mutableStateOf("未启动独立测试通道") }
+    var cancelCount by remember { mutableIntStateOf(0) }
+    var maxConcurrentTouches by remember { mutableIntStateOf(0) }
+    var testViewRef by remember { mutableStateOf<MultiTouchPadView?>(null) }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            standaloneBackend?.stop()
+            standaloneBackend = null
+        }
+    }
+
+    fun activeBackend(): TouchBackend? = AssistRuntimeBus.activeTouchBackend ?: standaloneBackend
+
+    fun readScreenInfo(): Triple<Int, Int, Int> {
+        val wm = context.getSystemService(WindowManager::class.java)
+        val b = wm.maximumWindowMetrics.bounds
+        val display = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            runCatching { context.display }.getOrNull() ?: wm.defaultDisplay
+        } else {
+            @Suppress("DEPRECATION")
+            wm.defaultDisplay
+        }
+        val rot = when (display?.rotation) {
+            Surface.ROTATION_90 -> 90
+            Surface.ROTATION_180 -> 180
+            Surface.ROTATION_270 -> 270
+            else -> 0
+        }
+        return Triple(b.width().coerceAtLeast(1), b.height().coerceAtLeast(1), rot)
+    }
+
+    fun targetNormCoords(): Triple<Float, Float, Int> {
+        val (sw, sh, rot) = readScreenInfo()
+        val v = testViewRef ?: return Triple(0.75f, 0.5f, rot)
+        val loc = IntArray(2)
+        v.getLocationOnScreen(loc)
+        val px = loc[0] + v.width * 0.75f
+        val py = loc[1] + v.height * 0.50f
+        return Triple((px / sw).coerceIn(0.01f, 0.99f), (py / sh).coerceIn(0.01f, 0.99f), rot)
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(UiColors.BgMain)
+            .padding(14.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        SectionCard(title = "多指零断触测试") {
+            Text(
+                text = "左手按住下方左侧区域持续滑动不松手，同时点击测试按钮触发右侧靶心点击，检查断触次数是否为 0。",
+                color = UiColors.TextSecondary,
+                fontSize = 12.sp,
+                lineHeight = 17.sp,
+            )
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                MetricItem(
+                    label = "断触 (ACTION_CANCEL)",
+                    value = "$cancelCount 次",
+                    modifier = Modifier.weight(1f),
+                )
+                MetricItem(
+                    label = "最大并发触点",
+                    value = "$maxConcurrentTouches 指",
+                    modifier = Modifier.weight(1f),
+                )
+            }
+
+            Text(
+                text = "状态: $backendStatus",
+                color = UiColors.TextSecondary,
+                fontSize = 11.sp,
+            )
+
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(
+                    onClick = {
+                        if (AssistRuntimeBus.activeTouchBackend != null) {
+                            backendStatus = "正在复用运行中服务通道 (${AssistRuntimeBus.activeTouchBackend?.name})"
+                            return@Button
+                        }
+                        scope.launch {
+                            standaloneBackend?.stop()
+                            val b: TouchBackend = when (selectedBackend) {
+                                InputBackendType.SHIZUKU_INJECT -> ShizukuTouchBackend(context) {
+                                    val (w, h, _) = readScreenInfo()
+                                    w to h
+                                }
+                                else -> RootTouchMixerBackend(context)
+                            }
+                            backendStatus = "正在启动 ${b.name}..."
+                            val res = b.start()
+                            if (res.isSuccess) {
+                                standaloneBackend = b
+                                backendStatus = "${b.name} 已就绪（连按3次音量下键可退出）"
+                            } else {
+                                backendStatus = "启动失败: ${res.exceptionOrNull()?.message}"
+                            }
+                        }
+                    },
+                    shape = ControlShape,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = UiColors.Accent,
+                        contentColor = UiColors.TextOnAccent,
+                    ),
+                ) {
+                    Text("启动测试", fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
+                }
+                OutlinedButton(
+                    onClick = {
+                        standaloneBackend?.stop()
+                        standaloneBackend = null
+                        backendStatus = "已停止独立测试通道"
+                    },
+                    shape = ControlShape,
+                    border = BorderStroke(1.dp, UiColors.BorderStrong),
+                ) {
+                    Text("停止", fontSize = 12.sp)
+                }
+                OutlinedButton(
+                    onClick = {
+                        cancelCount = 0
+                        maxConcurrentTouches = 0
+                    },
+                    shape = ControlShape,
+                    border = BorderStroke(1.dp, UiColors.BorderStrong),
+                ) {
+                    Text("清零", fontSize = 12.sp)
+                }
+            }
+
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(
+                    onClick = {
+                        val b = activeBackend() ?: return@OutlinedButton
+                        val (nx, ny, rot) = targetNormCoords()
+                        b.tap(5, nx, ny, 60, rot)
+                    },
+                    shape = ControlShape,
+                    border = BorderStroke(1.dp, UiColors.BorderStrong),
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Text("单次点击", fontSize = 12.sp)
+                }
+                OutlinedButton(
+                    onClick = {
+                        val b = activeBackend() ?: return@OutlinedButton
+                        val (nx, ny, rot) = targetNormCoords()
+                        b.tap(3, nx, ny, 1500, rot)
+                    },
+                    shape = ControlShape,
+                    border = BorderStroke(1.dp, UiColors.BorderStrong),
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Text("1.5s 长按", fontSize = 12.sp)
+                }
+                OutlinedButton(
+                    onClick = {
+                        val b = activeBackend() ?: return@OutlinedButton
+                        scope.launch {
+                            repeat(5) {
+                                val (nx, ny, rot) = targetNormCoords()
+                                b.tap(0, nx, ny, 55, rot)
+                                delay(180)
+                            }
+                        }
+                    },
+                    shape = ControlShape,
+                    border = BorderStroke(1.dp, UiColors.BorderStrong),
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Text("连点 5 次", fontSize = 12.sp)
+                }
+            }
+        }
+
+        AndroidView(
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(1f)
+                .clip(CardShape)
+                .border(1.dp, UiColors.Border, CardShape),
+            factory = { ctx ->
+                MultiTouchPadView(
+                    context = ctx,
+                    onStats = { cancels, concurrent ->
+                        cancelCount = cancels
+                        if (concurrent > maxConcurrentTouches) {
+                            maxConcurrentTouches = concurrent
+                        }
+                    },
+                ).also { testViewRef = it }
+            },
+        )
+    }
+}
+
+@SuppressLint("ViewConstructor")
+private class MultiTouchPadView(
+    context: Context,
+    private val onStats: (cancels: Int, maxConcurrent: Int) -> Unit,
+) : View(context) {
+
+    private data class ActiveTouch(
+        val id: Int,
+        val x: Float,
+        val y: Float,
+    )
+
+    private val touches = mutableListOf<ActiveTouch>()
+    private var cancels = 0
+
+    private val bgPaint = Paint().apply { color = Color.rgb(17, 20, 27) }
+    private val gridPaint = Paint().apply {
+        color = Color.rgb(30, 36, 48)
+        strokeWidth = 1.5f
+    }
+    private val zonePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(90, 148, 163, 184)
+        style = Paint.Style.STROKE
+        strokeWidth = 2.5f
+        pathEffect = DashPathEffect(floatArrayOf(12f, 10f), 0f)
+    }
+    private val targetPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(56, 189, 248)
+        style = Paint.Style.STROKE
+        strokeWidth = 3f
+    }
+    private val touchPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+    }
+    private val touchRingPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 3.5f
+    }
+    private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(203, 213, 225)
+        textSize = 26f
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        val w = width.toFloat()
+        val h = height.toFloat()
+        canvas.drawRect(0f, 0f, w, h, bgPaint)
+
+        val step = 72f
+        var gx = step
+        while (gx < w) {
+            canvas.drawLine(gx, 0f, gx, h, gridPaint)
+            gx += step
+        }
+        var gy = step
+        while (gy < h) {
+            canvas.drawLine(0f, gy, w, gy, gridPaint)
+            gy += step
+        }
+
+        val jx = w * 0.25f
+        val jy = h * 0.52f
+        canvas.drawCircle(jx, jy, minOf(w, h) * 0.25f, zonePaint)
+        canvas.drawText("左手滑动区", jx - 68f, jy + minOf(w, h) * 0.25f + 34f, textPaint)
+
+        val tx = w * 0.75f
+        val ty = h * 0.50f
+        canvas.drawCircle(tx, ty, 56f, targetPaint)
+        canvas.drawLine(tx - 76f, ty, tx + 76f, ty, targetPaint)
+        canvas.drawLine(tx, ty - 76f, tx, ty + 76f, targetPaint)
+        canvas.drawText("注入靶心", tx - 52f, ty - 70f, textPaint)
+
+        touches.forEachIndexed { idx, t ->
+            val c = if (idx == 0) Color.rgb(16, 185, 129) else Color.rgb(245, 196, 0)
+            touchPaint.color = Color.argb(110, Color.red(c), Color.green(c), Color.blue(c))
+            touchRingPaint.color = c
+            canvas.drawCircle(t.x, t.y, 44f, touchPaint)
+            canvas.drawCircle(t.x, t.y, 52f, touchRingPaint)
+            canvas.drawText("#${t.id}", t.x - 18f, t.y - 62f, textPaint)
+        }
+    }
+
+    @SuppressLint("ClickableViewAccessibility")
+    override fun onTouchEvent(event: MotionEvent): Boolean {
+        if (event.actionMasked == MotionEvent.ACTION_CANCEL) {
+            cancels++
+            touches.clear()
+            onStats(cancels, 0)
+            invalidate()
+            return true
+        }
+
+        val upIndex = when (event.actionMasked) {
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> event.actionIndex
+            else -> -1
+        }
+        touches.clear()
+        for (i in 0 until event.pointerCount) {
+            if (i == upIndex) continue
+            touches.add(ActiveTouch(event.getPointerId(i), event.getX(i), event.getY(i)))
+        }
+        onStats(cancels, touches.size)
+        invalidate()
+        return true
+    }
+}

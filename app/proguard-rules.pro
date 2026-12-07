@@ -1,0 +1,3 @@
+-keep class ai.onnxruntime.** { *; }
+-keep class com.endfield.combatassist.vision.NativeVision { *; }
+-keep class com.endfield.combatassist.input.ShizukuInputService { *; }

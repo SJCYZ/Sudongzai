@@ -1,0 +1,156 @@
+<div align="center">
+
+<img src="./docs/assets/logo.png" alt="速冻仔" width="128" />
+
+# 速冻仔 (Sudongzai)
+
+《明日方舟：终末地》安卓端侧战斗辅助工具
+
+[![Release](https://img.shields.io/badge/Release-v0.3.1-2ea44f?style=flat-square)](https://github.com/neverclover/Sudongzai/releases)
+[![Platform](https://img.shields.io/badge/Android-10%2B%20%7C%20arm64--v8a-3DDC84?style=flat-square)](https://github.com/neverclover/Sudongzai)
+[![License](https://img.shields.io/badge/License-GNU%20AGPL--3.0-blue?style=flat-square)](./LICENSE)
+
+</div>
+
+---
+
+## 简介
+
+**速冻仔 (`Sudongzai`)**（包名：`com.endfield.combatassist`）是面向《明日方舟：终末地》移动端的开源前台战斗辅助工具，项目名称取自干员伊冯（Yvonne）在战斗中部署的机器人「速冻仔」。
+
+应用运行于 Android 10+ (`arm64-v8a`) 设备，通过系统屏幕采集接口（`MediaProjection`）在本地完成战斗画面目标检测，并结合 Linux `/dev/uinput` 多槽位触控混流（Root）或 Shizuku 输入注入（免 Root），在玩家手动控制走位与镜头的同时辅助执行闪避、连携、蓄力打断与技能排轴。工具仅工作在系统图像采集与输入层，不读取、不修改、不 Hook 游戏进程内存、安装包或网络数据。
+
+## 核心功能
+
+1. **自动闪避**：识别敌人红圈与地面范围蓄力预警自动触发闪避；支持打断终结技长按优先保命、攻击判定未消退时二段补按，以及无技力打断时的蓄力闪避兜底。
+2. **连携、蓄力打断与技能循环**：自动响应连携技；检测敌人蓄力时自动释放战技打断（支持预留 0~2 格打断技力）；支持 1~4 号位独立设置循环/单次/禁用与自动终结技；大招特写动画与菜单界面自动暂停点击防误触。
+3. **EndAxis 排轴导入**：兼容 [EndAxis (`www.end-axis.com`)](https://www.end-axis.com/) 排轴分享码，按帧序驱动干员技能轴。
+4. **移动与视角零断触**：Root 模式下通过 `/dev/uinput` 独立分配物理触控槽位（Slot 0~9）与辅助点击槽位（Slot 10~15），左手推摇杆走位、右手滑视角时不会被辅助点击打断；附带连按 3 次音量下键强制释放触控与进程存活保护。免 Root 设备可切换至 Shizuku 注入模式，内置触控测试面板。
+5. **自由按键校准与多后端推理**：游戏内悬浮窗拖动对齐各按键位置，适配不同屏幕比例与刘海屏；支持高通 Hexagon NPU (QNN)、WebGPU、NNAPI 与 CPU XNNPACK 推理及离线模型转换脚本 [`tools/export_qnn_models.py`](./tools/export_qnn_models.py)。
+
+## 工作流程
+
+```mermaid
+flowchart LR
+    Capture["屏幕采集 (MediaProjection / JNI)"] --> Infer["模型推理 (QNN / WebGPU / NNAPI / XNNPACK)"]
+    Infer --> Engine["状态分析与动作决策 (闪避 / 连携 / 打断 / 排轴)"]
+    Engine --> Input["触控混流与悬浮校准 (Root uinput / Shizuku)"]
+```
+
+## 使用说明
+
+### 1. 安装与权限配置
+
+1. 从 [GitHub Releases](https://github.com/neverclover/Sudongzai/releases) 下载 `Sudongzai-v0.3.1-arm64.apk`（或自行从源码构建）并安装至 Android 10+ (`arm64-v8a`) 设备。
+2. 根据设备环境选择触控模式：
+   - **Root 模式（推荐）**：在 Magisk / KernelSU / APatch 中授予 Root 权限，可在应用控制台点击一键放行录屏与悬浮窗权限。运行期间如需强制释放触控独占，在 1.5 秒内连续按 3 次音量下键即可退出。
+   - **免 Root 模式**：启动并授权 Shizuku，在触控后端中选择 Shizuku 注入，并手动授予悬浮窗权限。
+
+### 2. 导入检测模型
+
+本仓库不内置、不分发任何 `.onnx` 模型权重文件。请先从上游 [MaaEnd Releases](https://github.com/MaaEnd/MaaEnd/releases) 获取官方模型或安装包：
+
+- **直接导入**：在应用控制台点击模型导入，选择下载的 `autofightv13.onnx` 或 `MaaEnd-*.apk`（应用支持直接从 MaaEnd APK 内嵌压缩包中流式提取 `autofightv13.onnx`，无需手动解压）。
+- **导入静态转换模型**：使用下方 `tools/export_qnn_models.py` 将 `autofightv13.onnx` 转换为 `640x320` 或 `640x384` 的 FP16 / QNN W8A16 模型后导入手机，可在应用内运行测速确认硬件后端是否正常加载。
+
+### 3. 触控验证与按键校准
+
+1. 打开「触控测试」面板，单指或多指持续滑动屏幕，确认辅助点击触发时轨迹不中断且 `ACTION_CANCEL` 计数为 `0`。
+2. 返回控制台设置推理后端、目标帧率及各号位技能策略（如需按轴释放技能，启用 EndAxis 排轴并粘贴分享码），启动悬浮窗。
+3. 进入游戏战斗界面，点击悬浮窗「校准」，将各虚拟锚点拖动至对应按键中心并保存，点击「开始」即可运行。
+
+## 离线模型转换
+
+上游 `autofightv13.onnx` 默认使用 `640x640` 输入。[`tools/export_qnn_models.py`](./tools/export_qnn_models.py) 可将网络输入重塑为更贴合横屏比例的静态 `640x320`（常见手机比例）与 `640x384`（16:9 / 16:10 平板与折叠屏比例），减少上下灰边无效计算，并导出 `*_fp16.onnx` 与高通 Hexagon NPU 适用的 `*_qnn_w8a16.onnx`（`QInt8` 权重 + `QUInt16` 激活，保留 FP32 输入/输出张量接口）。
+
+```bash
+# 安装 Python 依赖 (Python 3.10+)
+pip install onnx onnxruntime onnxconverter-common numpy pillow
+
+# 导出 640x320 与 640x384 的 FP16 及 QNN W8A16 模型
+python tools/export_qnn_models.py --input autofightv13.onnx --outdir dist
+
+# 可选：使用游戏战斗截图文件夹进行 W8A16 激活分布校准
+python tools/export_qnn_models.py --input autofightv13.onnx --outdir dist \
+    --calib-dir ./screenshots --calib-samples 64
+```
+
+选型参考：
+- **高通骁龙机型（Hexagon V68~V85）**：优先导入 `autofightv13_640x320_qnn_w8a16.onnx`（尤其在骁龙 7+ Gen 2 等 VTCM 容量较小的平台上更易整图运行于 NPU）或 `autofightv13_640x320_fp16.onnx`，推理后端选择 `Hexagon NPU (QNN)` 或自动择优。
+- **天玑 / Exynos / Tensor 机型**：导入 `autofightv13_640x320_fp16.onnx`，推理后端选择 `WebGPU` 或 `NNAPI`。
+- **平板与折叠屏展开态**：可选用 `640x384` 对应模型以保留更多纵向画面信息。
+
+## 从源码构建
+
+环境要求：
+- JDK 17+
+- Android SDK（`compileSdk 37`、`targetSdk 36`、`minSdk 29`）
+- Android NDK `29.0.13599879` 与 CMake `3.31.6`（构建时自动编译 `touch_mixer.cpp` 为 `libtouch_mixer.so` 并构建 `libvision_jni.so`）
+
+```bash
+git clone https://github.com/neverclover/Sudongzai.git
+cd Sudongzai
+
+# 运行 JVM 单元测试
+./gradlew testDebugUnitTest
+
+# 构建 arm64-v8a Debug APK (输出至 app/build/outputs/apk/debug/)
+./gradlew assembleDebug
+```
+
+目录结构：
+
+```text
+Sudongzai/
+├── app/src/
+│   ├── main/
+│   │   ├── assets/endaxis_block_frames.json   # 干员技能动作帧时长表 (源自 MaaEnd)
+│   │   ├── cpp/
+│   │   │   ├── jni_vision.cpp                 # RGBA->NCHW 缩放预处理与 YOLO11 NMS 解码
+│   │   │   └── touch_mixer.cpp                # Root EVIOCGRAB + /dev/uinput 16 槽位触控混流守护进程
+│   │   └── java/com/endfield/combatassist/
+│   │       ├── data/                          # DataStore 配置持久化与 APK/ZIP/ONNX 流式导入
+│   │       ├── engine/                        # 战斗状态机、滑窗状态分析、EndAxis 排轴与旋转映射
+│   │       ├── input/                         # Root uinput / Shizuku / 仅调试后端与权限辅助
+│   │       ├── service/                       # 前台录屏与实时推理调度服务
+│   │       ├── ui/                            # Compose 配置界面、触控测试面板与悬浮校准图层
+│   │       └── vision/                        # ScreenCaptureManager 与 OnnxDetector 多后端推理封装
+│   └── test/                                  # 状态机、分析器、时间轴与坐标映射单元测试
+├── docs/assets/                               # 项目图标资源 (logo.svg / logo.png)
+├── tools/export_qnn_models.py                 # 静态 640x320 / 640x384 FP16 & QNN W8A16 转换脚本
+├── CONTRIBUTING.md                            # 贡献与开发规范
+├── LICENSE                                    # GNU AGPL-3.0 许可证全文
+├── NOTICE                                     # 版权归属、上游致谢与免责声明摘要
+└── THIRD_PARTY_NOTICES.md                     # 第三方组件与许可证清单
+```
+
+## 版权归属、开源致谢与免责声明
+
+### 1. 开源许可证
+
+本项目（**速冻仔 / `Sudongzai`**，`Copyright (C) 2026 neverclover`）基于 [GNU Affero General Public License v3.0 (`GNU AGPL-3.0`)](./LICENSE) 开源发布。任何基于本项目的修改版本、衍生分发或网络服务部署，均须按照 GNU AGPL-3.0 条款开放对应源代码并保留完整的版权与上游归属声明（详见 [`NOTICE`](./NOTICE) 与 [`THIRD_PARTY_NOTICES.md`](./THIRD_PARTY_NOTICES.md)）。
+
+### 2. 上游项目致谢
+
+- **[MaaEnd](https://github.com/MaaEnd/MaaEnd)**（Copyright (C) MaaEnd Contributors，遵循 **GNU AGPL-3.0**）：
+  - 本项目复用了 MaaEnd 定义的 22 类 `autofightv13` 战斗目标检测标签体系，参考了其滑动窗口状态分析设计思路，并集成了干员技能动作帧时长数据 [`app/src/main/assets/endaxis_block_frames.json`](./app/src/main/assets/endaxis_block_frames.json)。
+  - 本源码仓库不包含、不分发任何 `.onnx` 模型权重文件；用户须自行从 MaaEnd 官方发布渠道获取并导入模型（或通过 [`tools/export_qnn_models.py`](./tools/export_qnn_models.py) 在本地转换），相关模型权重同样受 GNU AGPL-3.0 约束。
+- **[EndAxis](https://www.end-axis.com/)**：
+  - 致谢 EndAxis 提供的社区排轴分享码格式规范，使本项目能够兼容并解析社区分享的干员技能轴。
+
+### 3. 第三方开源组件与 SDK
+
+- `onnxruntime-android`（MIT License，Copyright (C) Microsoft Corporation）
+- `qnn-runtime` & `onnxruntime-android-qnn`（Qualcomm® AI Engine Direct SDK Maven Terms，Copyright (C) Qualcomm Technologies, Inc. —— 仅在 Gradle 构建期从 Maven Central 动态解析，本仓库不存储亦不分发相关专有二进制库）
+- `Shizuku`（Apache-2.0，Copyright (C) RikkaApps）
+- `libsu`（Apache-2.0，Copyright (C) John "topjohnwu" Wu）
+- AndroidX / Jetpack Compose / Kotlinx（Apache-2.0，Copyright (C) Google LLC / AOSP & JetBrains s.r.o.）
+
+完整依赖版本与协议说明见 [`THIRD_PARTY_NOTICES.md`](./THIRD_PARTY_NOTICES.md)。
+
+### 4. 游戏知识产权与使用免责声明
+
+1. **商标与著作权归属**：**《明日方舟：终末地》(Arknights: Endfield)**、**伊冯 (Yvonne)**、**速冻仔**及相关游戏名称、角色设定与标识均归 **上海鹰角网络科技有限公司 (Hypergryph) / GRYPHLINE** 所有。
+2. **非官方独立项目**：本项目为个人发起的独立、非商业开源技术项目，与上海鹰角网络科技有限公司 (Hypergryph) 及 GRYPHLINE 不存在任何隶属、合作、授权、赞助或背书关系。
+3. **无解包官方素材**：本仓库未包含、未分发任何从游戏客户端解包或提取的官方贴图、图标、模型或音频资源；项目图标 [`docs/assets/logo.svg`](./docs/assets/logo.svg) 为独立绘制的矢量图标。
+4. **风险自担**：本软件仅在系统公开的屏幕采集与输入子系统层面运行，不修改游戏内存或网络通信；但使用第三方自动化输入工具仍可能违反游戏服务条款（Terms of Service）。本项目仅供个人学习研究与无障碍辅助技术交流，请勿用于商业用途或破坏游戏公平性的场景，使用者须自行承担由此产生的一切账号与合规风险。

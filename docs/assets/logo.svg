@@ -1,0 +1,60 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+  
+  <defs>
+    <linearGradient id="bgDark2" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#171B24"/>
+      <stop offset="100%" stop-color="#0D1016"/>
+    </linearGradient>
+    <clipPath id="ballClip2">
+      <circle cx="512" cy="548" r="286"/>
+    </clipPath>
+  </defs>
+
+  <rect width="1024" height="1024" rx="224" fill="url(#bgDark2)"/>
+  
+  <!-- Subtle Ice-Cyan Cryo Ring Aura behind Sudongzai -->
+  <circle cx="512" cy="548" r="356" fill="none" stroke="#29D8C8" stroke-width="6" stroke-dasharray="22 16" opacity="0.35"/>
+
+  <!-- Pink Devil Tail (lower-left) -->
+  <line x1="312" y1="736" x2="138" y2="730" stroke="#141720" stroke-width="34" stroke-linecap="round"/>
+  <line x1="312" y1="736" x2="138" y2="730" stroke="#F08EC0" stroke-width="16" stroke-linecap="round"/>
+  <polygon points="96,728 154,696 146,728 154,760" fill="#F08EC0" stroke="#141720" stroke-width="14" stroke-linejoin="round"/>
+
+  <!-- Symmetrical Turquoise Mechanical Ear-Pods -->
+  <ellipse cx="224" cy="548" rx="46" ry="126" fill="#23C9B8" stroke="#141720" stroke-width="20"/>
+  <path d="M 202 496 L 242 532 M 202 600 L 242 564" stroke="#105E56" stroke-width="12" stroke-linecap="round"/>
+
+  <ellipse cx="800" cy="548" rx="46" ry="126" fill="#23C9B8" stroke="#141720" stroke-width="20"/>
+  <path d="M 822 496 L 782 532 M 822 600 L 782 564" stroke="#105E56" stroke-width="12" stroke-linecap="round"/>
+
+  <!-- Main Cel-Shaded Candy Pink Sphere -->
+  <g clip-path="url(#ballClip2)">
+    <circle cx="512" cy="548" r="286" fill="#E682B6"/>
+    <path d="M 220 620 C 360 760, 680 730, 790 470 L 820 850 L 210 850 Z" fill="#C45B92"/>
+    <ellipse cx="446" cy="332" rx="110" ry="38" transform="rotate(-12 446 332)" fill="#FAD7EA"/>
+    <path d="M 338 270 C 292 430, 292 666, 338 826" fill="none" stroke="#7A2B55" stroke-width="11"/>
+    <path d="M 686 270 C 732 430, 732 666, 686 826" fill="none" stroke="#7A2B55" stroke-width="11"/>
+    <rect x="316" y="526" width="52" height="26" rx="12" fill="#8C3362"/>
+    <rect x="656" y="526" width="52" height="26" rx="12" fill="#8C3362"/>
+  </g>
+  <circle cx="512" cy="548" r="286" fill="none" stroke="#141720" stroke-width="22"/>
+
+  <!-- Curved Faceted Pink Devil Horns -->
+  <polygon points="264,394 226,296 292,208 396,144 358,236 326,282 338,348"
+           fill="#EA8CBE" stroke="#141720" stroke-width="20" stroke-linejoin="round"/>
+  <polygon points="760,394 798,296 732,208 628,144 666,236 698,282 686,348"
+           fill="#EA8CBE" stroke="#141720" stroke-width="20" stroke-linejoin="round"/>
+
+  <!-- Forehead 001 + White Brow Ticks -->
+  <text x="512" y="378" text-anchor="middle" font-family="Bahnschrift, Arial" font-weight="900" font-size="40" letter-spacing="3" fill="#5E1F40">001</text>
+  <rect x="464" y="390" width="96" height="8" rx="4" fill="#7A2B55"/>
+  <polygon points="396,368 438,386 446,402 404,386" fill="#FFFFFF"/>
+  <polygon points="628,368 586,386 578,402 620,386" fill="#FFFFFF"/>
+
+  <!-- Crisp Glowing White Slanted Devil-Fang Eyes -->
+  <path d="M 378 422 L 486 456 L 482 548 C 476 596, 456 624, 432 624 C 402 624, 380 586, 376 516 L 394 504 L 376 492 Z"
+        fill="#FFE3F1" fill-opacity="0.45" stroke="#FFFFFF" stroke-width="18" stroke-linejoin="round"/>
+  <path d="M 646 422 L 538 456 L 542 548 C 548 596, 568 624, 592 624 C 622 624, 644 586, 648 516 L 630 504 L 648 492 Z"
+        fill="#FFE3F1" fill-opacity="0.45" stroke="#FFFFFF" stroke-width="18" stroke-linejoin="round"/>
+
+</svg>

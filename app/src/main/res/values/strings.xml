@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">速冻仔</string>
+    <string name="notification_channel_name">战斗辅助服务</string>
+    <string name="notification_title">战斗辅助运行中</string>
+    <string name="notification_text">正在识别画面并执行辅助操作</string>
+</resources>

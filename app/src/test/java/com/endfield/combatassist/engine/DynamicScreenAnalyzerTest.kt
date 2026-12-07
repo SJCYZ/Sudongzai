@@ -1,0 +1,154 @@
+package com.endfield.combatassist.engine
+
+import com.endfield.combatassist.model.ButtonKey
+import com.endfield.combatassist.model.CalibrationProfile
+import com.endfield.combatassist.model.DetectionBox
+import com.endfield.combatassist.model.DetectionLabel
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class DynamicScreenAnalyzerTest {
+
+    private fun box(label: DetectionLabel, cx: Float, cy: Float, w: Float = 0.03f, h: Float = 0.04f) =
+        DetectionBox(label, 0.9f, cx - w / 2f, cy - h / 2f, cx + w / 2f, cy + h / 2f)
+
+    @Test
+    fun `resolves end skill ready slots via nearest calibrated skill anchor on 20_9 layout`() {
+        // Custom 20:9 calibration shifted relative to 16:9 defaults
+        val cal = CalibrationProfile()
+            .withPoint(ButtonKey.SKILL_1, 0.70f, 0.85f)
+            .withPoint(ButtonKey.SKILL_2, 0.72f, 0.70f)
+            .withPoint(ButtonKey.SKILL_3, 0.78f, 0.58f)
+            .withPoint(ButtonKey.SKILL_4, 0.86f, 0.55f)
+
+        var t = 1000L
+        val analyzer = DynamicScreenAnalyzer { t }
+
+        repeat(3) {
+            t += 50L
+            analyzer.pushFrame(
+                listOf(
+                    box(DetectionLabel.END_SKILL_FULL_ADB, 0.725f, 0.71f), // slot 2
+                    box(DetectionLabel.END_SKILL_FULL_ADB, 0.855f, 0.54f), // slot 4
+                )
+            )
+        }
+
+        assertEquals(listOf(2, 4), analyzer.getEndSkillReadySlots(unusedOnly = false, calibration = cal))
+        analyzer.markLabelUsed(DetectionLabel.END_SKILL_FULL_ADB)
+        assertTrue(analyzer.getEndSkillReadySlots(unusedOnly = true, calibration = cal).isEmpty())
+    }
+
+    @Test
+    fun `clusters energy bars horizontally regardless of aspect ratio`() {
+        var t = 1000L
+        val analyzer = DynamicScreenAnalyzer { t }
+        repeat(3) {
+            t += 40L
+            analyzer.pushFrame(
+                listOf(
+                    box(DetectionLabel.ENERGY_LEVEL_FULL, 0.42f, 0.88f),
+                    box(DetectionLabel.ENERGY_LEVEL_FULL, 0.425f, 0.88f), // duplicate detection in same bar
+                    box(DetectionLabel.ENERGY_LEVEL_FULL, 0.48f, 0.88f),
+                )
+            )
+        }
+        assertEquals(2, analyzer.getEnergyLevel(unusedOnly = false))
+    }
+
+    @Test
+    fun `dodge compat mode ignores center zone EnemyDodge but keeps ground dodge`() {
+        val analyzer = DynamicScreenAnalyzer { 1000L }
+        analyzer.pushFrame(listOf(box(DetectionLabel.ENEMY_DODGE, 0.50f, 0.55f)))
+        assertTrue(analyzer.shouldDodge(compatMode = false))
+        assertFalse(analyzer.shouldDodge(compatMode = true))
+
+        analyzer.pushFrame(listOf(box(DetectionLabel.ENEMY_ATTACK_GROUND_DODGE, 0.50f, 0.55f)))
+        assertTrue(analyzer.shouldDodge(compatMode = true))
+    }
+
+    @Test
+    fun `right-edge adaptive calibration scales cleanly to 20_9 while preserving custom overrides`() {
+        val cal = CalibrationProfile()
+        // At 16:9, resolvedPointOf equals default 1280x720 normalized position
+        val skill1_16_9 = cal.resolvedPointOf(ButtonKey.SKILL_1, 1920, 1080)
+        assertEquals(926f / 1280f, skill1_16_9.nx, 1e-4f)
+        assertEquals(629f / 720f, skill1_16_9.ny, 1e-4f)
+
+        // At 20:9 (2400x1080), right-edge anchored SKILL_1 shifts right from 0.7234 to 0.77875
+        val skill1_20_9 = cal.resolvedPointOf(ButtonKey.SKILL_1, 2400, 1080)
+        assertEquals(0.77875f, skill1_20_9.nx, 1e-4f)
+        assertEquals(629f / 720f, skill1_20_9.ny, 1e-4f)
+
+        // Once user manually calibrates a key, resolvedPointOf returns user coordinates verbatim
+        val custom = cal.withPoint(ButtonKey.SKILL_1, 0.74f, 0.85f)
+        val kept = custom.resolvedPointOf(ButtonKey.SKILL_1, 2400, 1080)
+        assertEquals(0.74f, kept.nx, 1e-5f)
+        assertEquals(0.85f, kept.ny, 1e-5f)
+    }
+
+    @Test
+    fun `accumulating power triggers swiftly and combat entry works on immediate signals`() {
+        var t = 2000L
+        val analyzer = DynamicScreenAnalyzer { t }
+
+        // Frame 1: only ENEMY_ACCUMULATING_POWER appears immediately without waiting for 5-frame energy vote
+        analyzer.pushFrame(listOf(box(DetectionLabel.ENEMY_ACCUMULATING_POWER, 0.50f, 0.42f)))
+        assertTrue(analyzer.isInCombatEntry())
+        assertTrue(analyzer.isEnemyAccumulatingPower(unusedOnly = false))
+        assertTrue(analyzer.isInFightHud())
+
+        // Frame 2: transient occlusion frame still keeps 2-frame accumulating power signal alive
+        t += 50L
+        analyzer.pushFrame(listOf(box(DetectionLabel.ENERGY_LEVEL_FULL, 0.43f, 0.88f)))
+        assertTrue(analyzer.isEnemyAccumulatingPower(unusedOnly = false))
+    }
+
+    @Test
+    fun `dodge compat mode stays true when off-center EnemyDodge coexists with center VFX`() {
+        val analyzer = DynamicScreenAnalyzer { 1000L }
+        analyzer.pushFrame(
+            listOf(
+                box(DetectionLabel.ENEMY_DODGE, 0.50f, 0.55f),
+                box(DetectionLabel.ENEMY_DODGE, 0.22f, 0.45f),
+            )
+        )
+        assertTrue(analyzer.hasUnconsumedImmediateDodge(compatMode = true))
+        assertTrue(analyzer.shouldDodge(compatMode = true))
+    }
+
+    @Test
+    fun `unconsumed immediate dodge survives transient occlusion within 180ms window`() {
+        var t = 1000L
+        val analyzer = DynamicScreenAnalyzer { t }
+        analyzer.pushFrame(listOf(box(DetectionLabel.ENEMY_DODGE, 0.25f, 0.50f)))
+        assertTrue(analyzer.hasUnconsumedImmediateDodge(compatMode = false))
+
+        t += 120L
+        analyzer.pushFrame(listOf(box(DetectionLabel.ENERGY_LEVEL_FULL, 0.43f, 0.88f)))
+        assertTrue(analyzer.hasUnconsumedImmediateDodge(compatMode = false))
+
+        t += 100L // total 220ms > 180ms
+        assertFalse(analyzer.hasUnconsumedImmediateDodge(compatMode = false))
+
+        analyzer.pushFrame(listOf(box(DetectionLabel.ENEMY_DODGE, 0.25f, 0.50f)))
+        analyzer.consumeImmediateDodgeSignals()
+        assertFalse(analyzer.hasUnconsumedImmediateDodge(compatMode = false))
+    }
+
+    @Test
+    fun `ground charging triggers maturity dodge after 450ms across 3 frames`() {
+        var t = 5000L
+        val analyzer = DynamicScreenAnalyzer { t }
+        repeat(3) { idx ->
+            if (idx > 0) t += 240L
+            analyzer.pushFrame(listOf(box(DetectionLabel.ENEMY_ATTACK_GROUND_CHARGING, 0.50f, 0.50f)))
+        }
+        assertTrue(analyzer.shouldDodgeGroundCharging())
+        assertTrue(analyzer.shouldDodge(compatMode = true))
+        analyzer.markGroundChargingDodged()
+        assertFalse(analyzer.shouldDodgeGroundCharging())
+    }
+}

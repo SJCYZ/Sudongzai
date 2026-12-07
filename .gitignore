@@ -1,0 +1,57 @@
+# ==============================================================================
+# 速冻仔 (Sudongzai) — .gitignore
+# ==============================================================================
+
+# Gradle & Android Build Outputs
+.gradle/
+.kotlin/
+.cxx/
+build/
+**/build/
+local.properties
+captures/
+*.hprof
+
+# Android Studio / IntelliJ IDEA / VS Code
+.idea/
+*.iml
+*.ipr
+*.iws
+.vscode/
+.navigation/
+
+# Keystores & Signing Secrets (NEVER commit signing keys)
+*.jks
+*.keystore
+keystore.properties
+
+# Release Artifacts & Compiled Packages
+dist/
+*.apk
+*.aab
+*.apks
+*.dex
+*.so
+*.mp4
+
+# ONNX / ORT Model Weights (Not distributed in source repo; import from MaaEnd)
+*.onnx
+*.onnx.data
+*.ort
+
+# Python & Offline Model Conversion Tooling
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+tools/.cache/
+
+# OS & Logs
+.DS_Store
+Thumbs.db
+Desktop.ini
+*.log
+hs_err_pid*
+replay_pid*
