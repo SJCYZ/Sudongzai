@@ -309,6 +309,17 @@ public:
                 emitEvent(EV_SYN, SYN_REPORT, 0);
             }
             physFrameDirty_ = false;
+            droppingUntilReport_ = true;
+            return;
+        }
+        if (droppingUntilReport_) {
+            if (ev.type == EV_ABS && ev.code == ABS_MT_SLOT) {
+                // Keep local slot index aligned with kernel MT Type-B cursor without emitting.
+                physCurrentSlot_ = ev.value;
+            } else if (ev.type == EV_SYN && ev.code == SYN_REPORT) {
+                droppingUntilReport_ = false;
+                physFrameDirty_ = false;
+            }
             return;
         }
         if (ev.type == EV_ABS) {
@@ -342,20 +353,38 @@ public:
                 }
                 return;
             }
-            if (ev.code == ABS_MT_POSITION_X || ev.code == ABS_MT_POSITION_Y ||
-                ev.code == ABS_MT_TOUCH_MAJOR || ev.code == ABS_MT_PRESSURE ||
-                ev.code == ABS_MT_WIDTH_MAJOR || ev.code == ABS_MT_ORIENTATION) {
+            // Never forward orphan coordinates/pressure for an inactive or SYN_DROPPED-released slot (Issue #8).
+            if (!physSlots_[physCurrentSlot_].active) {
+                return;
+            }
+            if (ev.code == ABS_MT_POSITION_X || ev.code == ABS_MT_POSITION_Y) {
                 if (ev.code == ABS_MT_POSITION_X) physSlots_[physCurrentSlot_].x = ev.value;
                 if (ev.code == ABS_MT_POSITION_Y) physSlots_[physCurrentSlot_].y = ev.value;
-                if (ev.code == ABS_MT_TOUCH_MAJOR && ev.value > 0) {
-                    lastPhysMajor_ = std::clamp<int32_t>(ev.value, 1, std::max<int32_t>(16, phys_.major.max / 16));
-                }
-                if (ev.code == ABS_MT_PRESSURE && ev.value > 0) {
-                    lastPhysPressure_ = std::clamp<int32_t>(ev.value, 1, std::max<int32_t>(64, phys_.pressure.max / 2));
-                }
                 selectSlot(physCurrentSlot_);
                 emitEvent(EV_ABS, ev.code, ev.value);
                 physFrameDirty_ = true;
+                return;
+            }
+            if (ev.code == ABS_MT_TOUCH_MAJOR) {
+                if (ev.value > 0) {
+                    lastPhysMajor_ = std::clamp<int32_t>(ev.value, 1, std::max<int32_t>(16, phys_.major.max / 16));
+                }
+                if (phys_.hasMajor) {
+                    selectSlot(physCurrentSlot_);
+                    emitEvent(EV_ABS, ev.code, ev.value);
+                    physFrameDirty_ = true;
+                }
+                return;
+            }
+            if (ev.code == ABS_MT_PRESSURE) {
+                if (ev.value > 0) {
+                    lastPhysPressure_ = std::clamp<int32_t>(ev.value, 1, std::max<int32_t>(64, phys_.pressure.max / 2));
+                }
+                if (phys_.hasPressure) {
+                    selectSlot(physCurrentSlot_);
+                    emitEvent(EV_ABS, ev.code, ev.value);
+                    physFrameDirty_ = true;
+                }
                 return;
             }
             return;
@@ -530,6 +559,7 @@ private:
     int32_t lastPhysPressure_ = 0;
     bool btnTouchDown_ = false;
     bool physFrameDirty_ = false;
+    bool droppingUntilReport_ = false;
 };
 
 } // namespace

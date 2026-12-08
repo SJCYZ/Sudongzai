@@ -82,4 +82,11 @@ class ScreenCaptureMetricsTest {
         )
         assertEquals(2400 to 1080, fallback)
     }
+
+    @Test
+    fun `resolves capture dimensions dynamically for 640 and 1280 model long sides`() {
+        assertEquals(640 to 288, ScreenCaptureManager.resolveCaptureDimensions(2400, 1080, 640))
+        assertEquals(1280 to 576, ScreenCaptureManager.resolveCaptureDimensions(2400, 1080, 1280))
+        assertEquals(960 to 540, ScreenCaptureManager.resolveCaptureDimensions(960, 540, 1280))
+    }
 }

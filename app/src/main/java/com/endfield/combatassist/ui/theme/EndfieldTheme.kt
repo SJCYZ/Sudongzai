@@ -377,7 +377,7 @@ fun SwitchRow(
             .fillMaxWidth()
             .clickable { onCheckedChange(!checked) }
             .padding(vertical = 2.dp),
-        horizontalArrangement = Arrangement.SpaceBetween,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Text(

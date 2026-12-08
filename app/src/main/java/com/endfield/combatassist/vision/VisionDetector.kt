@@ -9,6 +9,8 @@ import java.nio.ByteBuffer
  */
 interface VisionDetector : AutoCloseable {
     val activeBackendTag: String
+    val preferredCaptureLongSide: Int
+        get() = OnnxDetector.INPUT_SIZE
     fun loadModel(modelPath: String, backend: InferenceBackend): Result<String>
     fun isLoaded(): Boolean
     fun prepareFromRgba(

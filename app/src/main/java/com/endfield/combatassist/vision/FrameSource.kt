@@ -6,6 +6,7 @@ package com.endfield.combatassist.vision
 interface FrameSource {
     val metrics: ScreenCaptureManager.ScreenMetrics
     fun isRunning(): Boolean
+    fun setTargetLongSide(longSide: Int) {}
     fun start()
     suspend fun detectLatestFrame(
         detector: VisionDetector,

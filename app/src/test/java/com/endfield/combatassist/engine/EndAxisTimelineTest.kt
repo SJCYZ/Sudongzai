@@ -122,6 +122,11 @@ class EndAxisTimelineTest {
         assertFalse(tl.setTimelineCode(encodeShareCode("{}")).ok)
         assertFalse(tl.selectScenario(1, listOf(1), emptyList(), true).selected)
 
+        // Exact Issue #8 payload: gzip("{}") -> "H4sIAAAAAAACA6uuBQBDv6ajAgAAAA"
+        val issue8EmptyShareCode = "H4sIAAAAAAACA6uuBQBDv6ajAgAAAA"
+        assertFalse(tl.setTimelineCode(issue8EmptyShareCode).ok)
+        assertFalse(EndAxisTimeline.inspect(issue8EmptyShareCode).ok)
+
         val emptyScenariosJson = """
             {
               "kind": "EndaxisProject",

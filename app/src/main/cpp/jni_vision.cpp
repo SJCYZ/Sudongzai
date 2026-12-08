@@ -106,9 +106,10 @@ Java_com_endfield_combatassist_vision_NativeVision_nativeRgbaToYoloTensor(
         return;
     }
 
+    // Match QNN calibration letterbox_rgb (do not clamp scale <= 1.0 when targetW/H > source frame, e.g. 1280x640).
     const double scale = std::min(
-        std::min(static_cast<double>(targetW) / width, static_cast<double>(targetH) / height),
-        1.0
+        static_cast<double>(targetW) / width,
+        static_cast<double>(targetH) / height
     );
     const int resizedW = std::max(1, static_cast<int>(std::floor(width * scale)));
     const int resizedH = std::max(1, static_cast<int>(std::floor(height * scale)));

@@ -165,6 +165,9 @@ class OnnxDetector(
     var modelInputH: Int = INPUT_SIZE
         private set
 
+    override val preferredCaptureLongSide: Int
+        get() = maxOf(modelInputW, modelInputH).coerceIn(320, 1920)
+
     private val letterboxMeta = FloatArray(3)
     private val decodeStats = FloatArray(1)
     private var lastPreparedW: Int = 0

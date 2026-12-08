@@ -238,4 +238,103 @@ class AssistPipelineReplayTest {
         controller.run()
         assertTrue("Detections inside floating overlay mask must never trigger combat taps, got ${backend.events}", backend.events.none { it.startsWith("tap:") })
     }
+
+    @Test
+    fun `releases held basic attack on capture frame stall and propagates custom 1280 model long side`() = runTest {
+        var nowMs = 10_000L
+        val backend = RecordingTouchBackend()
+        var recordedTargetLongSide = 0
+
+        val detector1280 = object : VisionDetector {
+            override val activeBackendTag: String = "FakeEP-1280"
+            override val preferredCaptureLongSide: Int = 1280
+            private var loaded = false
+            override fun loadModel(modelPath: String, backend: InferenceBackend): Result<String> {
+                loaded = true
+                return Result.success(activeBackendTag)
+            }
+            override fun isLoaded(): Boolean = loaded
+            override fun prepareFromRgba(
+                rgbaBuffer: ByteBuffer,
+                width: Int,
+                height: Int,
+                rowStride: Int,
+                pixelStride: Int,
+                maskNormRect: FloatArray?,
+            ): Int = 0
+            override fun runPrepared(srcW: Int, srcH: Int, confThreshold: Float): OnnxDetector.DetectResult =
+                OnnxDetector.DetectResult(emptyList(), 0f, srcW, srcH, 0)
+            override fun benchmarkAll(modelPath: String): List<OnnxDetector.BenchmarkEntry> = emptyList()
+            override fun close() { loaded = false }
+        }
+
+        val nullableFrames = ArrayDeque<OnnxDetector.DetectResult?>().apply {
+            // Frame 1: enter combat -> holds SLOT_ATTACK (down:4)
+            add(
+                OnnxDetector.DetectResult(
+                    boxes = listOf(box(DetectionLabel.ENEMY_TARGET, 0.5f, 0.3f)),
+                    maxRawScore = 0.91f,
+                    capW = 1280,
+                    capH = 576,
+                    errorCode = 0,
+                ),
+            )
+            // Subsequent polls return null (no new frames delivered for >= 650ms) while service is still running
+            add(null)
+            add(null)
+            add(null)
+        }
+        val eventsAtStallBeforeStop = mutableListOf<String>()
+
+        val stallingSource = object : FrameSource {
+            override val metrics = ScreenCaptureManager.ScreenMetrics(2400, 1080, 1280, 576, 420, 90)
+            private var running = false
+            override fun isRunning(): Boolean = running
+            override fun setTargetLongSide(longSide: Int) {
+                recordedTargetLongSide = longSide
+            }
+            override fun start() { running = true }
+            override suspend fun detectLatestFrame(
+                detector: VisionDetector,
+                confThreshold: Float,
+                maskNormRect: FloatArray?,
+            ): OnnxDetector.DetectResult? {
+                nowMs += 260L
+                if (nullableFrames.isEmpty()) {
+                    eventsAtStallBeforeStop.addAll(backend.events)
+                    running = false
+                    return null
+                }
+                return nullableFrames.removeFirst()
+            }
+            override suspend fun awaitNextFrame(timeoutMs: Long) = Unit
+            override fun stop() { running = false }
+        }
+
+        val cfg = AppConfig(
+            input = InputConfig(backend = InputBackendType.VISUAL_ONLY, jitterPx = 0, tapJitterMs = 0),
+            combat = CombatStrategyConfig(enableAttack = true, enableDodge = false, enableSkill = false, enableCombo = false, enableEndSkill = false),
+        )
+        val controller = AssistPipelineController(
+            configFlow = MutableStateFlow(cfg),
+            calibrationFlow = MutableStateFlow(CalibrationProfile()),
+            modelPathProvider = { "/fake/model_1280.onnx" },
+            detectorFactory = { _ -> detector1280 },
+            frameSourceFactory = { stallingSource },
+            inputFactory = { _, _ -> backend },
+            blockFramesMap = emptyMap(),
+            monotonicMs = { nowMs },
+            monotonicNs = { nowMs * 1_000_000L },
+            onFinish = { _, _ -> },
+        )
+
+        controller.run()
+        assertEquals(1280, recordedTargetLongSide)
+        val downIdx = eventsAtStallBeforeStop.indexOf("down:${CombatEngine.SLOT_ATTACK}")
+        val upIdx = eventsAtStallBeforeStop.indexOf("up:${CombatEngine.SLOT_ATTACK}")
+        val releaseAllIdx = eventsAtStallBeforeStop.indexOf("releaseAll")
+        assertTrue("Expected SLOT_ATTACK down during active frame, got $eventsAtStallBeforeStop", downIdx >= 0)
+        assertTrue("Expected SLOT_ATTACK up during >=650ms frame stall before stop(), got $eventsAtStallBeforeStop", upIdx > downIdx)
+        assertTrue("Expected releaseAll during >=650ms frame stall before stop(), got $eventsAtStallBeforeStop", releaseAllIdx > downIdx)
+    }
 }

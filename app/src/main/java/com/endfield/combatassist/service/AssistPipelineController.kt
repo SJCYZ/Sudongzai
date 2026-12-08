@@ -143,6 +143,7 @@ class AssistPipelineController(
             return@coroutineScope
         }
         frameSource = cap
+        cap.setTargetLongSide(det.preferredCaptureLongSide)
         val capStartRes = runCatching { cap.start() }
         if (capStartRes.isFailure) {
             val cause = capStartRes.exceptionOrNull()
@@ -255,6 +256,8 @@ class AssistPipelineController(
         var shizukuReconnectAttempts = 0
         var lastFrameMs = monotonicMs()
         var lastWaitingHudMs = 0L
+        var releasedOnFrameStall = false
+        var releasedWhilePaused = false
 
         while (currentCoroutineContext().isActive) {
             if (!cap.isRunning()) {
@@ -313,6 +316,9 @@ class AssistPipelineController(
                     }
                 }
                 currentCoroutineContext().ensureActive()
+                cap.setTargetLongSide(det.preferredCaptureLongSide)
+                lastFrameMs = monotonicMs()
+                releasedOnFrameStall = false
                 inferenceWarning = reloadResult.exceptionOrNull()?.let { cause ->
                     AppError(
                         code = ErrorCode.INFERENCE_BACKEND_FALLBACK,
@@ -375,6 +381,8 @@ class AssistPipelineController(
                 }
                 latency.clear()
                 frameP95Ms = 0f
+                lastFrameMs = monotonicMs()
+                releasedOnFrameStall = false
                 continue
             }
 
@@ -382,6 +390,12 @@ class AssistPipelineController(
                 latency.clear()
                 frameP95Ms = 0f
                 eng.reset(backend)
+                if (!releasedWhilePaused) {
+                    backend.releaseAll()
+                    releasedWhilePaused = true
+                }
+                lastFrameMs = monotonicMs()
+                releasedOnFrameStall = false
                 AssistRuntimeBus.update {
                     it.copy(
                         paused = true,
@@ -393,6 +407,7 @@ class AssistPipelineController(
                 delay(200)
                 continue
             }
+            releasedWhilePaused = false
 
             if (backend is ShizukuTouchBackend && !backend.isAlive()) {
                 eng.reset(backend)
@@ -443,6 +458,11 @@ class AssistPipelineController(
 
                 if (result == null) {
                     val now = monotonicMs()
+                    if (!releasedOnFrameStall && now - lastFrameMs >= FRAME_STALL_RELEASE_MS) {
+                        eng.reset(backend)
+                        backend.releaseAll()
+                        releasedOnFrameStall = true
+                    }
                     if (config.debug.showDebugBoxes && now - lastFrameMs > 500L && now - lastWaitingHudMs >= 500L) {
                         val m = cap.metrics
                         onDebugWaiting(m.capW, m.capH, m.rotationDeg)
@@ -456,6 +476,7 @@ class AssistPipelineController(
                 if (paused || config.input.backend != selectedInput) continue
                 check(result.errorCode == 0) { "识别返回错误码 ${result.errorCode}" }
                 lastFrameMs = monotonicMs()
+                releasedOnFrameStall = false
                 val boxes = if (maskRect != null && maskRect.size >= 4) {
                     result.boxes.filterNot { b ->
                         var masked = false
@@ -612,6 +633,7 @@ class AssistPipelineController(
 
     private fun cleanup() {
         runCatching { engine?.reset(touchBackend) }
+        runCatching { touchBackend?.releaseAll() }
         runCatching { touchBackend?.stop() }
         runCatching { frameSource?.stop() }
         runCatching { detector?.close() }
@@ -621,5 +643,9 @@ class AssistPipelineController(
         detector = null
         engine = null
         AppLogger.info("Pipeline", "Assist pipeline cleaned up")
+    }
+
+    companion object {
+        internal const val FRAME_STALL_RELEASE_MS = 650L
     }
 }

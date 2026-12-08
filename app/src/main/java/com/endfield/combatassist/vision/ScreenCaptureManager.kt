@@ -45,8 +45,19 @@ class ScreenCaptureManager(
     private var lastMetricsCheckMs: Long = 0L
 
     @Volatile
+    private var targetLongSide: Int = OnnxDetector.INPUT_SIZE
+
+    @Volatile
     override var metrics: ScreenMetrics = readScreenMetrics()
         private set
+
+    override fun setTargetLongSide(longSide: Int) {
+        val clamped = longSide.coerceIn(320, 1920)
+        if (targetLongSide != clamped) {
+            targetLongSide = clamped
+            orientationDirty.set(true)
+        }
+    }
 
     private val running = AtomicBoolean(false)
 
@@ -243,10 +254,7 @@ class ScreenCaptureManager(
             rotDeg = rotDeg,
         )
 
-        val longSide = max(w, h).toFloat()
-        val scale = (OnnxDetector.INPUT_SIZE.toFloat() / longSide).coerceAtMost(1f)
-        val capW = ((w * scale).roundToInt() and 0xFFFE).coerceAtLeast(2)
-        val capH = ((h * scale).roundToInt() and 0xFFFE).coerceAtLeast(2)
+        val (capW, capH) = resolveCaptureDimensions(w, h, targetLongSide)
         val dpi = displayCtx.resources.displayMetrics.densityDpi.coerceAtLeast(160)
 
         return ScreenMetrics(
@@ -260,6 +268,19 @@ class ScreenCaptureManager(
     }
 
     companion object {
+        internal fun resolveCaptureDimensions(
+            screenW: Int,
+            screenH: Int,
+            targetLongSide: Int = OnnxDetector.INPUT_SIZE,
+        ): Pair<Int, Int> {
+            val clampedTarget = targetLongSide.coerceIn(320, 1920)
+            val longSide = max(screenW, screenH).coerceAtLeast(1).toFloat()
+            val scale = (clampedTarget.toFloat() / longSide).coerceAtMost(1f)
+            val capW = ((screenW * scale).roundToInt() and 0xFFFE).coerceAtLeast(2)
+            val capH = ((screenH * scale).roundToInt() and 0xFFFE).coerceAtLeast(2)
+            return capW to capH
+        }
+
         internal fun resolveOrientedDimensions(
             boundsW: Int,
             boundsH: Int,
