@@ -19,7 +19,9 @@ import kotlin.random.Random
 
 class CombatEngineTest {
 
-    private class RecordingBackend : TouchBackend {
+    private class RecordingBackend(
+        override val supportsConcurrentHold: Boolean = true,
+    ) : TouchBackend {
         data class TapRecord(val slot: Int, val nx: Float, val ny: Float, val durationMs: Int, val rot: Int)
         val taps = mutableListOf<TapRecord>()
         val downs = mutableListOf<Int>()
@@ -774,5 +776,87 @@ class CombatEngineTest {
         assertTrue("Expected ~1.5s countdown, got ${hud.nextAction?.etaSec}", hud.nextAction!!.etaSec in 1.2f..1.8f)
         assertEquals(3, hud.upcomingAction?.operatorSlot)
         assertTrue(hud.upcomingAction?.isUltimate == true)
+    }
+
+    @Test
+    fun `single-gesture accessibility backend pulses periodic basic attacks without blocking skills or ultimate`() {
+        var now = 200_000L
+        val analyzer = DynamicScreenAnalyzer { now }
+        val engine = CombatEngine(analyzer, clockMs = { now }, random = Random(0))
+        val a11yBackend = RecordingBackend(supportsConcurrentHold = false)
+        val cal = CalibrationProfile()
+        val s1 = cal.resolvedPointOf(ButtonKey.SWITCH_1, 2400, 1080)
+        val k1 = cal.resolvedPointOf(ButtonKey.SKILL_1, 2400, 1080)
+        val pAttack = cal.resolvedPointOf(ButtonKey.ATTACK, 2400, 1080)
+
+        val cfg = CombatConfig(
+            enableAttack = true,
+            enableSkill = true,
+            enableDodge = true,
+            enableEndSkill = true,
+            reserveSkillLevel = 1,
+            ultimateHoldMs = 1500L,
+            jitterPx = 0,
+            tapJitterMs = 0,
+        )
+
+        val idleFightFrame = listOf(
+            box(DetectionLabel.CHARACTER_SELECT, s1.nx, s1.ny),
+            box(DetectionLabel.CHARACTER_HEALTH_NORMAL, s1.nx, s1.ny),
+            box(DetectionLabel.ENERGY_LEVEL_EMPTY, 0.43f, 0.88f),
+            box(DetectionLabel.ENEMY_LOCKED, 0.50f, 0.42f),
+        )
+
+        // 1. Enter combat on idle tick -> immediately pulses SLOT_ATTACK tap (never persistent down)
+        val out1 = engine.step(idleFightFrame, 2400, 1080, 90, cfg, cal, a11yBackend)
+        assertTrue("Accessibility mode must not issue persistent down(), got ${a11yBackend.downs}", a11yBackend.downs.isEmpty())
+        assertEquals(1, a11yBackend.taps.size)
+        assertEquals(CombatEngine.SLOT_ATTACK, a11yBackend.taps[0].slot)
+        assertEquals(CombatTimingDefaults.ACCESSIBILITY_ATTACK_TAP_MS, a11yBackend.taps[0].durationMs)
+        assertEquals(pAttack.nx, a11yBackend.taps[0].nx, 1e-3f)
+        assertTrue(out1.triggeredActions.contains("连点普攻"))
+
+        // 2. Before ACCESSIBILITY_ATTACK_INTERVAL_MS (210ms), does not spam extra taps
+        now += 100L
+        engine.step(idleFightFrame, 2400, 1080, 90, cfg, cal, a11yBackend)
+        assertEquals(1, a11yBackend.taps.size)
+
+        // 3. After 220ms elapsed, pulses next basic attack tap
+        now += 120L
+        engine.step(idleFightFrame, 2400, 1080, 90, cfg, cal, a11yBackend)
+        assertEquals(2, a11yBackend.taps.size)
+        assertEquals(CombatEngine.SLOT_ATTACK, a11yBackend.taps[1].slot)
+
+        // 4. When SP exceeds reserve, skill fires FIRST and suppresses basic-attack pulse during SKILL_BUSY_MS
+        now += 250L
+        val skillReadyFrame = listOf(
+            box(DetectionLabel.CHARACTER_SELECT, s1.nx, s1.ny),
+            box(DetectionLabel.CHARACTER_HEALTH_NORMAL, s1.nx, s1.ny),
+            box(DetectionLabel.ENERGY_LEVEL_FULL, 0.43f, 0.88f),
+            box(DetectionLabel.ENERGY_LEVEL_FULL, 0.50f, 0.88f),
+            box(DetectionLabel.ENEMY_LOCKED, 0.50f, 0.42f),
+        )
+        engine.step(skillReadyFrame, 2400, 1080, 90, cfg, cal, a11yBackend)
+        assertEquals(3, a11yBackend.taps.size)
+        assertEquals(CombatEngine.SLOT_SKILL, a11yBackend.taps[2].slot)
+
+        // 5. During ultimate 1.5s hold, basic-attack pulses never interrupt the ultimate
+        now += 300L
+        val ultReadyFrame = idleFightFrame + box(DetectionLabel.END_SKILL_FULL_ADB, k1.nx - 0.025f, k1.ny)
+        repeat(2) {
+            now += 30L
+            engine.step(ultReadyFrame, 2400, 1080, 90, cfg, cal, a11yBackend)
+        }
+        val tapsAfterUltStart = a11yBackend.taps.size
+        assertEquals(CombatEngine.SLOT_ULTIMATE, a11yBackend.taps.last().slot)
+        now += 400L
+        engine.step(idleFightFrame, 2400, 1080, 90, cfg, cal, a11yBackend)
+        assertEquals("Basic attack pulse must not fire while ultimate hold is active", tapsAfterUltStart, a11yBackend.taps.size)
+
+        // 6. After ultimate hold finishes, periodic basic attack resumes cleanly
+        now += 1_300L
+        engine.step(idleFightFrame, 2400, 1080, 90, cfg, cal, a11yBackend)
+        assertEquals(tapsAfterUltStart + 1, a11yBackend.taps.size)
+        assertEquals(CombatEngine.SLOT_ATTACK, a11yBackend.taps.last().slot)
     }
 }

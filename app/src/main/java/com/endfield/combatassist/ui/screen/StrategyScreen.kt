@@ -112,7 +112,7 @@ fun StrategyScreen(
                     fontSize = 12.sp,
                     fontWeight = FontWeight.Medium,
                 )
-                SwitchRow("自动按住普攻", combat.enableAttack) { v ->
+                SwitchRow("自动普攻（长按 / 无障碍智能连点）", combat.enableAttack) { v ->
                     onUpdateConfig { it.copy(combat = it.combat.copy(enableAttack = v)) }
                 }
                 SwitchRow("残血自动切人", combat.enableHealthSwitch) { v ->

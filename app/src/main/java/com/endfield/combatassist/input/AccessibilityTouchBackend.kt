@@ -11,6 +11,8 @@ class AccessibilityTouchBackend(
 
     override val name: String = "AccessibilityGesture"
 
+    override val supportsConcurrentHold: Boolean = false
+
     override suspend fun start(): Result<Unit> = runCatching {
         require(AccessibilityTouchService.isConnected()) {
             "无障碍触控服务未开启，请在系统无障碍设置中启用「速冻仔」"
@@ -24,21 +26,31 @@ class AccessibilityTouchBackend(
         val px = nx.coerceIn(0f, 1f) * (w - 1).coerceAtLeast(1)
         val py = ny.coerceIn(0f, 1f) * (h - 1).coerceAtLeast(1)
         val preempt = slot == CombatTimingDefaults.SLOT_DODGE
-        svc.dispatchTapGesture(px, py, w, h, durationMs, preempt = preempt)
+        val lowPriority = slot == CombatTimingDefaults.SLOT_ATTACK
+        svc.dispatchTapGesture(px, py, w, h, durationMs, preempt = preempt, lowPriority = lowPriority)
     }
 
     override fun down(slot: Int, nx: Float, ny: Float, rotationDeg: Int) {
-        // Android's single-gesture Accessibility API cannot hold basic attack concurrently
-        // with dodge/skill taps without blocking them; ignore continuous attack holds here.
-        if (slot == CombatTimingDefaults.SLOT_ATTACK) return
-        tap(slot, nx, ny, durationMs = 60, rotationDeg = rotationDeg)
+        tap(
+            slot = slot,
+            nx = nx,
+            ny = ny,
+            durationMs = CombatTimingDefaults.ACCESSIBILITY_ATTACK_TAP_MS,
+            rotationDeg = rotationDeg,
+        )
     }
 
     override fun move(slot: Int, nx: Float, ny: Float, rotationDeg: Int) = Unit
 
-    override fun up(slot: Int) = Unit
+    override fun up(slot: Int) {
+        if (slot == CombatTimingDefaults.SLOT_ULTIMATE) {
+            AccessibilityTouchService.instance?.cancelActiveState()
+        }
+    }
 
-    override fun releaseAll() = Unit
+    override fun releaseAll() {
+        AccessibilityTouchService.instance?.cancelActiveState()
+    }
 
     override fun isAlive(): Boolean = AccessibilityTouchService.isConnected()
 

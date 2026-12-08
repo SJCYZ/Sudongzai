@@ -23,27 +23,27 @@ class AccessibilityTouchService : AccessibilityService() {
     private val gestureInFlight = AtomicBoolean(false)
     private val gestureGen = AtomicLong(0L)
 
+    @Volatile
+    private var activeGestureLowPriority: Boolean = false
+
     override fun onServiceConnected() {
         super.onServiceConnected()
         instance = this
-        gestureGen.incrementAndGet()
-        gestureInFlight.set(false)
+        cancelActiveState()
         AppLogger.info("Accessibility", "AccessibilityTouchService connected")
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) = Unit
 
     override fun onInterrupt() {
-        gestureGen.incrementAndGet()
-        gestureInFlight.set(false)
+        cancelActiveState()
     }
 
     override fun onUnbind(intent: Intent?): Boolean {
         if (instance === this) {
             instance = null
         }
-        gestureGen.incrementAndGet()
-        gestureInFlight.set(false)
+        cancelActiveState()
         AppLogger.info("Accessibility", "AccessibilityTouchService unbound")
         return super.onUnbind(intent)
     }
@@ -52,16 +52,22 @@ class AccessibilityTouchService : AccessibilityService() {
         if (instance === this) {
             instance = null
         }
-        gestureGen.incrementAndGet()
-        gestureInFlight.set(false)
+        cancelActiveState()
         AppLogger.info("Accessibility", "AccessibilityTouchService disconnected")
         super.onDestroy()
     }
 
+    fun cancelActiveState() {
+        gestureGen.incrementAndGet()
+        activeGestureLowPriority = false
+        gestureInFlight.set(false)
+    }
+
     /**
-     * Dispatches a single tap/hold gesture. When [preempt] is true (e.g. P0 Dodge),
-     * intentionally supersedes any in-flight gesture (such as a 1.5s ultimate hold)
-     * and tracks a generation ID so the cancelled callback cannot clobber the new gesture.
+     * Dispatches a single tap/hold gesture.
+     * - [preempt] (e.g. P0 Dodge) supersedes any in-flight gesture including a 1.5s ultimate hold.
+     * - Normal combat actions ([lowPriority] == false: Combo, Skill, Break, Ultimate) automatically
+     *   supersede an in-flight [lowPriority] basic-attack pulse so periodic basic attacks never drop skills.
      */
     fun dispatchTapGesture(
         px: Float,
@@ -70,6 +76,7 @@ class AccessibilityTouchService : AccessibilityService() {
         maxH: Int,
         durationMs: Int,
         preempt: Boolean = false,
+        lowPriority: Boolean = false,
     ): Boolean {
         if (!px.isFinite() || !py.isFinite()) return false
         val safeW = (maxW - 1).coerceAtLeast(1).toFloat()
@@ -81,12 +88,26 @@ class AccessibilityTouchService : AccessibilityService() {
         val myGen: Long
         if (preempt) {
             myGen = gestureGen.incrementAndGet()
+            activeGestureLowPriority = false
             gestureInFlight.set(true)
+        } else if (!lowPriority) {
+            if (gestureInFlight.compareAndSet(false, true)) {
+                myGen = gestureGen.incrementAndGet()
+                activeGestureLowPriority = false
+            } else if (activeGestureLowPriority) {
+                // Supersede short basic-attack pulse immediately so Combo/Skill/Ultimate is never dropped.
+                myGen = gestureGen.incrementAndGet()
+                activeGestureLowPriority = false
+                gestureInFlight.set(true)
+            } else {
+                return false
+            }
         } else {
             if (!gestureInFlight.compareAndSet(false, true)) {
                 return false
             }
             myGen = gestureGen.incrementAndGet()
+            activeGestureLowPriority = true
         }
 
         val path = Path().apply { moveTo(clampedX, clampedY) }
@@ -100,6 +121,7 @@ class AccessibilityTouchService : AccessibilityService() {
                     object : GestureResultCallback() {
                         override fun onCompleted(gestureDescription: GestureDescription?) {
                             if (gestureGen.get() == myGen) {
+                                activeGestureLowPriority = false
                                 gestureInFlight.set(false)
                             }
                         }
@@ -107,14 +129,17 @@ class AccessibilityTouchService : AccessibilityService() {
                         override fun onCancelled(gestureDescription: GestureDescription?) {
                             val wasSuperseded = gestureGen.get() != myGen
                             if (!wasSuperseded) {
+                                activeGestureLowPriority = false
                                 gestureInFlight.set(false)
-                                AppLogger.logError(
-                                    AppError(
-                                        code = ErrorCode.ACCESSIBILITY_GESTURE_FAILED,
-                                        module = "Accessibility",
-                                        detail = "Gesture cancelled by system",
-                                    ),
-                                )
+                                if (!lowPriority) {
+                                    AppLogger.logError(
+                                        AppError(
+                                            code = ErrorCode.ACCESSIBILITY_GESTURE_FAILED,
+                                            module = "Accessibility",
+                                            detail = "Gesture cancelled by system",
+                                        ),
+                                    )
+                                }
                             }
                         }
                     },
@@ -123,9 +148,12 @@ class AccessibilityTouchService : AccessibilityService() {
             }.getOrDefault(false)
             if (!ok) {
                 if (gestureGen.get() == myGen) {
+                    activeGestureLowPriority = false
                     gestureInFlight.set(false)
                 }
-                AppLogger.warn("Accessibility", "dispatchGesture returned false", ErrorCode.ACCESSIBILITY_GESTURE_FAILED)
+                if (!lowPriority) {
+                    AppLogger.warn("Accessibility", "dispatchGesture returned false", ErrorCode.ACCESSIBILITY_GESTURE_FAILED)
+                }
             }
         }
         return true

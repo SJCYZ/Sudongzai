@@ -76,6 +76,7 @@ class CombatEngine(
 
     private var attackHeld: Boolean = false
     private var lastAttackReassertMs: Long = NO_TIMESTAMP
+    private var lastAttackPulseAtMs: Long = NO_TIMESTAMP
 
     fun reset(touchBackend: TouchBackend? = null) {
         analyzer.clear()
@@ -98,6 +99,7 @@ class CombatEngine(
         pendingEnergyDecayAtMs = 0L
         pendingEnergyBaselineRaw = 0
         lastAttackReassertMs = NO_TIMESTAMP
+        lastAttackPulseAtMs = NO_TIMESTAMP
         releaseAttackIfHeld(touchBackend)
         freePolicy.reset()
         endAxisPolicy.reset()
@@ -272,9 +274,13 @@ class CombatEngine(
             activePolicy.onUltimateCompleted()
         }
 
-        // Optional basic attack hold (skip reassert while ultimate hold is active, H-E3)
+        // Optional basic attack hold for multi-slot backends (skip reassert while ultimate hold is active, H-E3)
         if (!ultimateInFlight) {
-            updateBasicAttackHold(now, config, calibration, screenW, screenH, rotationDeg, touchBackend, actions)
+            if (touchBackend.supportsConcurrentHold) {
+                updateBasicAttackHold(now, config, calibration, screenW, screenH, rotationDeg, touchBackend, actions)
+            } else if (attackHeld) {
+                releaseAttackIfHeld(touchBackend)
+            }
         }
 
         val policyCtx = CombatPolicyContext(
@@ -370,6 +376,30 @@ class CombatEngine(
                     activePolicy.setExternalPaused(true)
                 }
             }
+        }
+
+        // Single-gesture backends (AccessibilityService) cannot hold basic attack concurrently with skills;
+        // pulse non-blocking short taps on idle offensive ticks so basic attack combos chain reliably.
+        if (!touchBackend.supportsConcurrentHold &&
+            config.combat.enableAttack &&
+            lastTapPt == null &&
+            now >= ultimateBusyUntilMs &&
+            now >= actionBusyUntilMs &&
+            now - lastAttackPulseAtMs >= CombatTimingDefaults.ACCESSIBILITY_ATTACK_INTERVAL_MS
+        ) {
+            val pt = calibration.resolvedPointOf(ButtonKey.ATTACK, screenW, screenH)
+            val (jx, jy) = jitterNorm(pt.nx, pt.ny, config.input.jitterPx, screenW, screenH)
+            touchBackend.tap(
+                slot = SLOT_ATTACK,
+                nx = jx,
+                ny = jy,
+                durationMs = CombatTimingDefaults.ACCESSIBILITY_ATTACK_TAP_MS,
+                rotationDeg = rotationDeg,
+            )
+            lastAttackPulseAtMs = now
+            lastTapPt = jx to jy
+            lastTapLbl = "普攻"
+            actions.add("连点普攻")
         }
 
         return CombatStepOutcome(
@@ -546,10 +576,11 @@ class CombatEngine(
         pendingEnergySpendCount = 0
         pendingEnergyDecayAtMs = 0L
         pendingEnergyBaselineRaw = 0
+        lastAttackPulseAtMs = NO_TIMESTAMP
         freePolicy.reset()
         endAxisPolicy.reset()
 
-        if (config.combat.enableAttack && !attackHeld) {
+        if (config.combat.enableAttack && touchBackend.supportsConcurrentHold && !attackHeld) {
             val pt = calibration.resolvedPointOf(ButtonKey.ATTACK, screenW, screenH)
             val (jx, jy) = jitterNorm(pt.nx, pt.ny, config.input.jitterPx, screenW, screenH)
             touchBackend.down(SLOT_ATTACK, jx, jy, rotationDeg)

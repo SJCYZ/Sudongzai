@@ -14,6 +14,8 @@ object CombatTimingDefaults {
     const val PAUSE_TIMEOUT_MS = 10_000L
     const val POST_EXIT_REENTRY_COOLDOWN_MS = 600L
     const val ATTACK_REASSERT_MS = 5_000L
+    const val ACCESSIBILITY_ATTACK_INTERVAL_MS = 210L
+    const val ACCESSIBILITY_ATTACK_TAP_MS = 45
     const val BREAK_COOLDOWN_MS = 600L
     const val SKILL_COOLDOWN_MS = 450L
     const val SWITCH_COOLDOWN_MS = 800L

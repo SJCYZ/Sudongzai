@@ -12,6 +12,16 @@ package com.endfield.combatassist.input
  */
 interface TouchBackend {
     val name: String
+
+    /**
+     * True when the backend can maintain a continuous [down] hold on one slot (e.g. basic attack)
+     * while concurrently injecting [tap] gestures on other slots (Root uinput & Shizuku multi-pointer).
+     * Single-gesture backends (Android AccessibilityService) override this to false so [CombatEngine]
+     * drives basic attack via non-blocking periodic tap pulses between higher-priority actions.
+     */
+    val supportsConcurrentHold: Boolean
+        get() = true
+
     suspend fun start(): Result<Unit>
     fun tap(slot: Int, nx: Float, ny: Float, durationMs: Int, rotationDeg: Int)
     fun down(slot: Int, nx: Float, ny: Float, rotationDeg: Int)
