@@ -5,17 +5,19 @@ import android.content.Context
 import android.content.ServiceConnection
 import android.content.pm.PackageManager
 import android.os.IBinder
+import android.os.RemoteException
 import com.endfield.combatassist.BuildConfig
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import rikka.shizuku.Shizuku
-import java.util.concurrent.ConcurrentHashMap
 
 class ShizukuTouchBackend(
     private val context: Context,
@@ -25,8 +27,9 @@ class ShizukuTouchBackend(
     override val name: String = "ShizukuInject"
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val tapJobs = ConcurrentHashMap<Int, Job>()
-    private val lastPoints = ConcurrentHashMap<Int, Pair<Float, Float>>()
+    private val stateLock = Any()
+    private val tapJobs = mutableMapOf<Int, Job>()
+    private val lastPoints = mutableMapOf<Int, Pair<Float, Float>>()
 
     @Volatile
     private var service: IShizukuInputService? = null
@@ -41,6 +44,7 @@ class ShizukuTouchBackend(
 
             val ready = CompletableDeferred<IShizukuInputService>()
             val args = Shizuku.UserServiceArgs(ComponentName(context, ShizukuInputService::class.java))
+                .tag("input")
                 .daemon(false)
                 .processNameSuffix("input")
                 .debuggable(BuildConfig.DEBUG)
@@ -49,73 +53,164 @@ class ShizukuTouchBackend(
             val conn = object : ServiceConnection {
                 override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
                     val stub = IShizukuInputService.Stub.asInterface(binder)
-                    service = stub
-                    ready.complete(stub)
+                    synchronized(stateLock) {
+                        if (connection !== this) return
+                        if (stub == null) {
+                            ready.completeExceptionally(IllegalStateException("Shizuku 触控服务返回空接口"))
+                            return
+                        }
+                        service = stub
+                        ready.complete(stub)
+                    }
                 }
 
                 override fun onServiceDisconnected(name: ComponentName?) {
-                    service = null
+                    synchronized(stateLock) {
+                        if (connection === this) {
+                            service = null
+                            if (!ready.isCompleted) {
+                                ready.completeExceptionally(IllegalStateException("Shizuku 触控服务连接中断"))
+                            }
+                        }
+                    }
                 }
             }
-            serviceArgs = args
-            connection = conn
+            // Register handles under stateLock, then call Shizuku.bindUserService OUTSIDE lock (H-P4 AB-BA deadlock fix).
+            synchronized(stateLock) {
+                serviceArgs = args
+                connection = conn
+            }
             Shizuku.bindUserService(args, conn)
-            withTimeout(5000L) { ready.await() }
+            checkNotNull(withTimeoutOrNull(5000L) { ready.await() }) { "等待 Shizuku 触控服务超时" }
             Unit
         }.onFailure {
             stop()
+            if (it is CancellationException) throw it
         }
     }
 
     override fun tap(slot: Int, nx: Float, ny: Float, durationMs: Int, rotationDeg: Int) {
-        tapJobs.remove(slot)?.cancel()
         val (px, py) = toScreenPixels(nx, ny)
-        lastPoints[slot] = px to py
-        val svc = service ?: return
-        svc.injectTouch(slot, ShizukuInputService.ACTION_DOWN, px, py)
-        tapJobs[slot] = scope.launch {
+        val svc: IShizukuInputService = synchronized(stateLock) {
+            tapJobs.remove(slot)?.cancel()
+            lastPoints[slot] = px to py
+            service ?: return
+        }
+        if (!safeInject(svc, slot, ShizukuInputService.ACTION_DOWN, px, py)) return
+        val job = scope.launch(start = CoroutineStart.LAZY) {
             delay(durationMs.coerceIn(10, 5000).toLong())
-            service?.injectTouch(slot, ShizukuInputService.ACTION_UP, px, py)
+            val shouldLift = synchronized(stateLock) {
+                if (service === svc && tapJobs[slot] === coroutineContext[Job]) {
+                    tapJobs.remove(slot)
+                    lastPoints.remove(slot)
+                    true
+                } else {
+                    false
+                }
+            }
+            if (shouldLift) {
+                safeInject(svc, slot, ShizukuInputService.ACTION_UP, px, py)
+            }
+        }
+        val shouldStart = synchronized(stateLock) {
+            if (service === svc) {
+                tapJobs[slot] = job
+                true
+            } else {
+                false
+            }
+        }
+        if (shouldStart) {
+            job.start()
+        } else {
+            job.cancel()
         }
     }
 
     override fun down(slot: Int, nx: Float, ny: Float, rotationDeg: Int) {
-        tapJobs.remove(slot)?.cancel()
         val (px, py) = toScreenPixels(nx, ny)
-        lastPoints[slot] = px to py
-        service?.injectTouch(slot, ShizukuInputService.ACTION_DOWN, px, py)
+        val svc = synchronized(stateLock) {
+            tapJobs.remove(slot)?.cancel()
+            lastPoints[slot] = px to py
+            service ?: return
+        }
+        safeInject(svc, slot, ShizukuInputService.ACTION_DOWN, px, py)
     }
 
     override fun move(slot: Int, nx: Float, ny: Float, rotationDeg: Int) {
         val (px, py) = toScreenPixels(nx, ny)
-        lastPoints[slot] = px to py
-        service?.injectTouch(slot, ShizukuInputService.ACTION_MOVE, px, py)
+        val svc = synchronized(stateLock) {
+            lastPoints[slot] = px to py
+            service ?: return
+        }
+        safeInject(svc, slot, ShizukuInputService.ACTION_MOVE, px, py)
     }
 
     override fun up(slot: Int) {
-        tapJobs.remove(slot)?.cancel()
-        val (px, py) = lastPoints.remove(slot) ?: (0f to 0f)
-        service?.injectTouch(slot, ShizukuInputService.ACTION_UP, px, py)
+        val pair = synchronized(stateLock) {
+            tapJobs.remove(slot)?.cancel()
+            val pt = lastPoints.remove(slot) ?: (0f to 0f)
+            val svc = service ?: return
+            svc to pt
+        }
+        safeInject(pair.first, slot, ShizukuInputService.ACTION_UP, pair.second.first, pair.second.second)
     }
 
     override fun releaseAll() {
-        tapJobs.values.forEach { it.cancel() }
-        tapJobs.clear()
-        lastPoints.clear()
-        runCatching { service?.releaseAll() }
+        val svc = synchronized(stateLock) {
+            tapJobs.values.forEach { it.cancel() }
+            tapJobs.clear()
+            lastPoints.clear()
+            service
+        }
+        try {
+            svc?.releaseAll()
+        } catch (_: RemoteException) {
+            invalidateService(svc)
+        } catch (_: Throwable) {
+            invalidateService(svc)
+        }
     }
 
     override fun isAlive(): Boolean = service?.asBinder()?.isBinderAlive == true
 
     override fun stop() {
         releaseAll()
-        val args = serviceArgs
-        val conn = connection
-        serviceArgs = null
-        connection = null
-        service = null
-        if (args != null && conn != null) {
-            runCatching { Shizuku.unbindUserService(args, conn, true) }
+        val pair = synchronized(stateLock) {
+            val args = serviceArgs
+            val conn = connection
+            serviceArgs = null
+            connection = null
+            service = null
+            args to conn
+        }
+        // Call unbindUserService outside stateLock to prevent AB-BA lock inversion.
+        if (pair.first != null && pair.second != null) {
+            runCatching { Shizuku.unbindUserService(pair.first!!, pair.second!!, true) }
+        }
+    }
+
+    private fun safeInject(svc: IShizukuInputService, slot: Int, action: Int, px: Float, py: Float): Boolean {
+        return try {
+            svc.injectTouch(slot, action, px, py)
+            true
+        } catch (_: RemoteException) {
+            invalidateService(svc)
+            false
+        } catch (_: Throwable) {
+            invalidateService(svc)
+            false
+        }
+    }
+
+    private fun invalidateService(dead: IShizukuInputService?) {
+        synchronized(stateLock) {
+            if (service === dead) {
+                service = null
+                tapJobs.values.forEach { it.cancel() }
+                tapJobs.clear()
+                lastPoints.clear()
+            }
         }
     }
 

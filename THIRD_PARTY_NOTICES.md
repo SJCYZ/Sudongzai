@@ -2,7 +2,7 @@
 
 **速冻仔 (`Sudongzai`)**
 - **Repository**: <https://github.com/neverclover/Sudongzai>
-- **Version**: `v0.3.1`
+- **Version**: `v0.4.0` (`standard` & `qnn` flavors)
 - **Package ID**: `com.endfield.combatassist`
 - **Copyright**: `Copyright (C) 2026 neverclover`
 - **Primary License**: [GNU Affero General Public License v3.0 (`GNU AGPL-3.0`)](./LICENSE)
@@ -62,7 +62,7 @@ All third-party dependencies below are resolved at build time via Gradle from Go
 - **Distribution & Licensing Note**:
   - Qualcomm® AI Engine Direct, Qualcomm® Hexagon™, Snapdragon®, and Adreno™ are trademarks or registered trademarks of Qualcomm Incorporated / Qualcomm Technologies, Inc.
   - These artifacts are governed by the **Qualcomm® AI Engine Direct SDK License / Maven Terms** published alongside the Maven Central packages.
-  - **Source Repository Notice**: None of the Qualcomm QNN `.aar` or `.so` binaries (`libQnnHtp.so`, `libQnnGpu.so`, `libQnnHtpV*Stub.so`, `libQnnHtpV*Skel.so`, `libonnxruntime_providers_qnn.so`) are stored or redistributed in this source repository; Gradle resolves them dynamically from Maven Central during local or CI builds.
+  - **Source Repository Notice**: None of the Qualcomm QNN `.aar` or `.so` binaries (`libQnnHtp.so`, `libQnnGpu.so`, `libQnnHtpV*Stub.so`, `libQnnHtpV*Skel.so`, `libonnxruntime_providers_qnn.so`) are stored or redistributed in this source repository; Gradle resolves them dynamically from Maven Central only for the `qnn` product flavor (`standard` builds exclude QNN entirely).
 
 ### 2.3 Shizuku (`Apache-2.0`)
 

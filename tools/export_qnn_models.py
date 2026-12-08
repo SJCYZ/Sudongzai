@@ -62,8 +62,9 @@ import argparse
 import copy
 import sys
 import tempfile
+from functools import partial
 from pathlib import Path
-from typing import Iterable, List, Sequence, Tuple
+from typing import Callable, Iterator, List, Sequence, Tuple
 
 YOLO_STRIDES: Tuple[int, int, int] = (8, 16, 32)
 INSTALL_CMD = "pip install onnx onnxruntime onnxconverter-common numpy pillow"
@@ -423,13 +424,12 @@ def generate_calibration_batches(
     num_samples: int,
     seed: int,
     calib_dir: Path | None = None,
-) -> List["np.ndarray"]:
+) -> Iterator["np.ndarray"]:
     """Load real Endfield screenshots from `calib_dir` if supplied; otherwise synthesize
     structured combat-HUD & dodge-flash frames matching `[0.0, 1.0]` RGB NCHW statistics.
     """
     import numpy as np
 
-    batches: List[np.ndarray] = []
     if calib_dir is not None:
         if not calib_dir.is_dir():
             raise FileNotFoundError(f"Calibration directory does not exist: {calib_dir}")
@@ -445,13 +445,15 @@ def generate_calibration_batches(
         if not image_paths:
             raise RuntimeError(f"No calibration images ({', '.join(exts)}) found in {calib_dir}")
 
-        selected = image_paths[: max(1, num_samples)]
+        count = min(len(image_paths), max(1, num_samples))
+        indices = np.linspace(0, len(image_paths) - 1, count, dtype=int)
+        selected = [image_paths[index] for index in indices]
         print(f"  [calib] Loading {len(selected)} real screenshot(s) from {calib_dir}")
         for img_path in selected:
             with Image.open(img_path) as im:
                 rgb = np.asarray(im.convert("RGB"), dtype=np.uint8)
-            batches.append(_letterbox_image_to_nchw(rgb, dst_w, dst_h))
-        return batches
+            yield _letterbox_image_to_nchw(rgb, dst_w, dst_h)
+        return
 
     print(
         f"  [calib] Generating {num_samples} deterministic synthetic Endfield combat-HUD "
@@ -510,9 +512,7 @@ def generate_calibration_batches(
             frame[:, :pad, :] = 114.0 / 255.0
             frame[:, dst_h - pad :, :] = 114.0 / 255.0
 
-        batches.append(np.ascontiguousarray(np.clip(frame, 0.0, 1.0)[None, :, :, :], dtype=np.float32))
-
-    return batches
+        yield np.ascontiguousarray(np.clip(frame, 0.0, 1.0)[None, :, :, :], dtype=np.float32)
 
 
 def export_fp16(reshaped_model, out_path: Path) -> None:
@@ -527,16 +527,32 @@ def export_fp16(reshaped_model, out_path: Path) -> None:
     onnx.save(fp16_model, str(out_path))
 
 
+def _make_calibration_reader(input_name: str, batch_factory: Callable[[], Iterator["np.ndarray"]]):
+    from onnxruntime.quantization import CalibrationDataReader
+
+    class BatchDataReader(CalibrationDataReader):
+        def __init__(self) -> None:
+            self.rewind()
+
+        def get_next(self):
+            batch = next(self._iter, None)
+            return None if batch is None else {input_name: batch}
+
+        def rewind(self):
+            self._iter = batch_factory()
+
+    return BatchDataReader()
+
+
 def export_qnn_w8a16(
     reshaped_model,
     out_path: Path,
-    calib_batches: Sequence["np.ndarray"],
+    batch_factory: Callable[[], Iterator["np.ndarray"]],
     per_channel: bool = False,
 ) -> None:
     """Export QNN HTP-optimized W8A16 QDQ model (`QuantType.QInt8` weights + `QuantType.QUInt16` activations)."""
     import onnx
     from onnxruntime.quantization import (
-        CalibrationDataReader,
         CalibrationMethod,
         QuantFormat,
         QuantType,
@@ -545,14 +561,6 @@ def export_qnn_w8a16(
     )
 
     input_name = reshaped_model.graph.input[0].name
-
-    class _BatchDataReader(CalibrationDataReader):
-        def __init__(self, name: str, tensors: Iterable["np.ndarray"]) -> None:
-            self._name = name
-            self._iter = iter([{name: t} for t in tensors])
-
-        def get_next(self):
-            return next(self._iter, None)
 
     with tempfile.TemporaryDirectory(prefix="sudongzai_qnn_") as tmp_dir:
         tmp_dir_path = Path(tmp_dir)
@@ -581,7 +589,7 @@ def export_qnn_w8a16(
         try:
             from onnxruntime.quantization.execution_providers.qnn import get_qnn_qdq_config
 
-            reader = _BatchDataReader(input_name, calib_batches)
+            reader = _make_calibration_reader(input_name, batch_factory)
             qnn_config = get_qnn_qdq_config(
                 model_input=str(quant_input_path),
                 calibration_data_reader=reader,
@@ -600,7 +608,7 @@ def export_qnn_w8a16(
             pass
 
         if not used_qnn_helper:
-            reader = _BatchDataReader(input_name, calib_batches)
+            reader = _make_calibration_reader(input_name, batch_factory)
             quantize_static(
                 model_input=str(quant_input_path),
                 model_output=str(out_path),
@@ -628,16 +636,25 @@ def verify_exported_model(model_path: Path, expected_w: int, expected_h: int) ->
     sess = ort.InferenceSession(
         str(model_path), sess_options=sess_opts, providers=["CPUExecutionProvider"]
     )
-    in_meta = sess.get_inputs()[0]
-    dummy = np.full((1, 3, expected_h, expected_w), 114.0 / 255.0, dtype=np.float32)
-    outputs = sess.run(None, {in_meta.name: dummy})
-    out_arr = outputs[0]
+    inputs, outputs = sess.get_inputs(), sess.get_outputs()
+    if len(inputs) != 1 or len(outputs) != 1:
+        raise RuntimeError(f"Expected one input and one output in {model_path.name}")
+    in_meta, out_meta = inputs[0], outputs[0]
+    expected_input = (1, 3, expected_h, expected_w)
+    expected_output = (1, 26, count_yolo_anchors(expected_w, expected_h))
+    for meta, expected in ((in_meta, expected_input), (out_meta, expected_output)):
+        if meta.type != "tensor(float)" or tuple(meta.shape) != expected:
+            raise RuntimeError(
+                f"Unexpected signature for {model_path.name} tensor {meta.name}: "
+                f"{meta.type} {meta.shape}; expected float32 {expected}."
+            )
 
-    expected_anchors = count_yolo_anchors(expected_w, expected_h)
-    if out_arr.ndim != 3 or out_arr.shape[0] != 1 or out_arr.shape[2] != expected_anchors:
+    dummy = np.full(expected_input, 114.0 / 255.0, dtype=np.float32)
+    out_arr = sess.run([out_meta.name], {in_meta.name: dummy})[0]
+    if out_arr.dtype != np.float32 or out_arr.shape != expected_output:
         raise RuntimeError(
-            f"Unexpected output tensor shape {out_arr.shape} in {model_path.name}; "
-            f"expected (1, 26, {expected_anchors})."
+            f"Unexpected output {out_arr.dtype} {out_arr.shape} in {model_path.name}; "
+            f"expected float32 {expected_output}."
         )
     if not np.isfinite(out_arr).all():
         raise RuntimeError(f"Non-finite values detected in output of {model_path.name}!")
@@ -699,7 +716,8 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         if "w8a16" in args.formats:
             w8a16_out = outdir / f"{stem}_{dst_w}x{dst_h}_qnn_w8a16.onnx"
-            calib_batches = generate_calibration_batches(
+            batch_factory = partial(
+                generate_calibration_batches,
                 dst_w=dst_w,
                 dst_h=dst_h,
                 num_samples=args.calib_samples,
@@ -713,7 +731,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             export_qnn_w8a16(
                 reshaped,
                 w8a16_out,
-                calib_batches=calib_batches,
+                batch_factory=batch_factory,
                 per_channel=args.per_channel,
             )
             exported_files.append((w8a16_out, dst_w, dst_h))

@@ -4,4 +4,5 @@
     <string name="notification_channel_name">战斗辅助服务</string>
     <string name="notification_title">战斗辅助运行中</string>
     <string name="notification_text">正在识别画面并执行辅助操作</string>
+    <string name="accessibility_touch_description">仅用于免 Root / 免调试模式下派发战斗点击手势，不读取窗口文本内容。</string>
 </resources>

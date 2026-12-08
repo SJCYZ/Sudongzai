@@ -151,4 +151,122 @@ class DynamicScreenAnalyzerTest {
         analyzer.markGroundChargingDodged()
         assertFalse(analyzer.shouldDodgeGroundCharging())
     }
+
+    @Test
+    fun `long enemy and transient dodge windows survive eviction of detailed frames`() {
+        var now = 1000L
+        val analyzer = DynamicScreenAnalyzer { now }
+        analyzer.pushFrame(listOf(
+            box(DetectionLabel.ENEMY_TARGET, 0.1f, 0.1f),
+            box(DetectionLabel.ENEMY_DODGE, 0.1f, 0.2f),
+        ))
+        repeat(16) {
+            now += 10
+            analyzer.pushFrame(emptyList())
+        }
+        assertEquals(5, analyzer.frameCount())
+        assertTrue(analyzer.hasUnconsumedImmediateDodge(compatMode = true))
+        analyzer.consumeImmediateDodgeSignals()
+        assertFalse(analyzer.hasUnconsumedImmediateDodge(compatMode = true))
+        now = 6000L
+        assertTrue(analyzer.hasAnyEnemySignal())
+        now++
+        assertFalse(analyzer.hasAnyEnemySignal())
+    }
+
+    @Test
+    fun `compatibility mode excludes a centered dodge after the frame is evicted`() {
+        var now = 1000L
+        val analyzer = DynamicScreenAnalyzer { now }
+        analyzer.pushFrame(listOf(box(DetectionLabel.ENEMY_DODGE, 0.5f, 0.5f)))
+        repeat(6) {
+            now += 10L
+            analyzer.pushFrame(emptyList())
+        }
+        assertTrue(analyzer.hasUnconsumedImmediateDodge(compatMode = false))
+        assertFalse(analyzer.hasUnconsumedImmediateDodge(compatMode = true))
+        analyzer.clear()
+        assertFalse(analyzer.hasAnyEnemySignal())
+        assertFalse(analyzer.hasUnconsumedImmediateDodge(compatMode = false))
+    }
+
+    @Test
+    fun `always-on MENU_LIST and MENU_OPERATORS do not block combat and non-ROI CHARACTER_LEVEL is ignored`() {
+        var now = 2000L
+        val analyzer = DynamicScreenAnalyzer { now }
+        repeat(3) {
+            now += 50L
+            analyzer.pushFrame(
+                listOf(
+                    box(DetectionLabel.MENU_LIST, 0.05f, 0.06f),
+                    box(DetectionLabel.MENU_OPERATORS, 0.90f, 0.06f),
+                    // Stray digits near top-left floating pill (outside operator card zones)
+                    box(DetectionLabel.CHARACTER_LEVEL, 0.14f, 0.18f),
+                    box(DetectionLabel.ENERGY_LEVEL_FULL, 0.44f, 0.88f),
+                ),
+            )
+        }
+        assertFalse("Stray CHARACTER_LEVEL outside operator strip must be ignored", analyzer.hasCharacterLevel())
+        assertTrue("Combat entry must succeed even with MENU_LIST/MENU_OPERATORS visible", analyzer.isInCombatEntry())
+        assertTrue("Fight HUD must remain active with MENU_LIST/MENU_OPERATORS visible", analyzer.isInFightHud())
+
+        // Genuine out-of-combat CHARACTER_LEVEL inside mobile top-right operator strip IS recognized
+        repeat(3) {
+            now += 50L
+            analyzer.pushFrame(
+                listOf(box(DetectionLabel.CHARACTER_LEVEL, 0.82f, 0.16f)),
+            )
+        }
+        assertTrue(analyzer.hasCharacterLevel())
+
+        // Stray ENERGY_LEVEL_EMPTY outside bottom-center energy ROI (e.g. top-left overlay region) never fakes energy=0
+        val cleanAnalyzer = DynamicScreenAnalyzer { now }
+        repeat(3) {
+            now += 50L
+            cleanAnalyzer.pushFrame(
+                listOf(box(DetectionLabel.ENERGY_LEVEL_EMPTY, 0.10f, 0.16f)),
+            )
+        }
+        assertEquals(-1, cleanAnalyzer.getEnergyLevel(unusedOnly = false))
+        assertFalse(cleanAnalyzer.isInCombatEntry())
+    }
+
+    @Test
+    fun `tablet 4_3 width-scaling, ROTATION_270 right-cutout 4-operator clustering, and Slot 4 ADB ultimate offset work accurately`() {
+        val cal = CalibrationProfile()
+        // 4:3 tablet (2048x1536): width-scaled nx matches 1280x720 default nx, bottom-anchored ny shifts toward bottom
+        val skill1Tablet = cal.resolvedPointOf(ButtonKey.SKILL_1, 2048, 1536)
+        assertEquals(926f / 1280f, skill1Tablet.nx, 1e-4f)
+        assertTrue("4:3 bottom-anchored SKILL_1 ny (${skill1Tablet.ny}) must sit lower than 16:9 (${629f / 720f})", skill1Tablet.ny > 629f / 720f)
+
+        // ROTATION_270 20:9 phone (2400x1080) with 120px right camera cutout shifting all 4 operator cards left by 0.05 nx:
+        var now = 3000L
+        val analyzer = DynamicScreenAnalyzer { now }
+        val cutoutShift = 0.05f
+        val s1 = cal.resolvedPointOf(ButtonKey.SWITCH_1, 2400, 1080)
+        val s2 = cal.resolvedPointOf(ButtonKey.SWITCH_2, 2400, 1080)
+        val s3 = cal.resolvedPointOf(ButtonKey.SWITCH_3, 2400, 1080)
+        val s4 = cal.resolvedPointOf(ButtonKey.SWITCH_4, 2400, 1080)
+        // Also shift Slot 4's END_SKILL_FULL_ADB badge left by -40px (720p) + 45px safe inset = -85px in 720p (-0.118 * H)
+        val k4 = cal.resolvedPointOf(ButtonKey.SKILL_4, 2400, 1080)
+        val shiftedSlot4UltNx = k4.nx - (85f / 720f) * (1080f / 2400f)
+
+        repeat(3) {
+            now += 50L
+            analyzer.pushFrame(
+                listOf(
+                    box(DetectionLabel.CHARACTER_HEALTH_NORMAL, s1.nx - cutoutShift, s1.ny),
+                    box(DetectionLabel.CHARACTER_HEALTH_NORMAL, s2.nx - cutoutShift, s2.ny),
+                    box(DetectionLabel.CHARACTER_DIED, s3.nx - cutoutShift, s3.ny),
+                    box(DetectionLabel.CHARACTER_HEALTH_NORMAL, s4.nx - cutoutShift, s4.ny),
+                    box(DetectionLabel.END_SKILL_FULL_ADB, shiftedSlot4UltNx, k4.ny),
+                ),
+            )
+        }
+
+        assertEquals("Right-cutout shifted 4-operator strip must still report all 4 operators", 4, analyzer.estimateCharacterCount(cal, 2400, 1080))
+        assertEquals(listOf(3), analyzer.getDiedSlots(cal, 2400, 1080))
+        assertEquals(listOf(1, 2, 4), analyzer.getHealthNormalSlots(cal, 2400, 1080))
+        assertEquals("Left-shifted Slot 4 END_SKILL_FULL_ADB must bind to Slot 4, not Slot 3", listOf(4), analyzer.getEndSkillReadySlots(false, cal, 2400, 1080))
+    }
 }

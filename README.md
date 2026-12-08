@@ -6,7 +6,7 @@
 
 《明日方舟：终末地》安卓端侧战斗辅助工具
 
-[![Release](https://img.shields.io/badge/Release-v0.3.1-2ea44f?style=flat-square)](https://github.com/neverclover/Sudongzai/releases)
+[![Release](https://img.shields.io/badge/Release-v0.4.0-2ea44f?style=flat-square)](https://github.com/neverclover/Sudongzai/releases)
 [![Platform](https://img.shields.io/badge/Android-10%2B%20%7C%20arm64--v8a-3DDC84?style=flat-square)](https://github.com/neverclover/Sudongzai)
 [![License](https://img.shields.io/badge/License-GNU%20AGPL--3.0-blue?style=flat-square)](./LICENSE)
 
@@ -26,7 +26,7 @@
 
 1. **自动闪避**：识别敌人红圈与地面范围蓄力预警自动触发闪避；支持打断终结技长按优先保命、攻击判定未消退时二段补按，以及无技力打断时的蓄力闪避兜底。
 2. **连携、蓄力打断与技能循环**：自动响应连携技；检测敌人蓄力时自动释放战技打断（支持预留 0~2 格打断技力）；支持 1~4 号位独立设置循环/单次/禁用与自动终结技；大招特写动画与菜单界面自动暂停点击防误触。
-3. **EndAxis 排轴导入**：兼容 [EndAxis (`www.end-axis.com`)](https://www.end-axis.com/) 排轴分享码，按帧序驱动干员技能轴。
+3. **EndAxis 排轴与实时指示器**：兼容 [EndAxis (`www.end-axis.com`)](https://www.end-axis.com/) 排轴分享码，按帧序驱动干员技能轴；支持多配队排轴槽位保存/一键切换、1~4 号位泳道可视化时间轴详情以及可自由显隐的局内排轴实时悬浮指示器。
 4. **移动与视角零断触**：Root 模式下通过 `/dev/uinput` 独立分配物理触控槽位（Slot 0~9）与辅助点击槽位（Slot 10~15），左手推摇杆走位、右手滑视角时不会被辅助点击打断；附带连按 3 次音量下键强制释放触控与进程存活保护。免 Root 设备可切换至 Shizuku 注入模式，内置触控测试面板。
 5. **自由按键校准与多后端推理**：游戏内悬浮窗拖动对齐各按键位置，适配不同屏幕比例与刘海屏；支持高通 Hexagon NPU (QNN)、WebGPU、NNAPI 与 CPU XNNPACK 推理及离线模型转换脚本 [`tools/export_qnn_models.py`](./tools/export_qnn_models.py)。
 
@@ -43,10 +43,14 @@ flowchart LR
 
 ### 1. 安装与权限配置
 
-1. 从 [GitHub Releases](https://github.com/neverclover/Sudongzai/releases) 下载 `Sudongzai-v0.3.1-arm64.apk`（或自行从源码构建）并安装至 Android 10+ (`arm64-v8a`) 设备。
-2. 根据设备环境选择触控模式：
-   - **Root 模式（推荐）**：在 Magisk / KernelSU / APatch 中授予 Root 权限，可在应用控制台点击一键放行录屏与悬浮窗权限。运行期间如需强制释放触控独占，在 1.5 秒内连续按 3 次音量下键即可退出。
-   - **免 Root 模式**：启动并授权 Shizuku，在触控后端中选择 Shizuku 注入，并手动授予悬浮窗权限。
+1. 从 [GitHub Releases](https://github.com/neverclover/Sudongzai/releases) 按机型选择对应 `arm64-v8a` 安装包：
+   - **`Sudongzai-v0.4.0-qnn-arm64.apk`**：内置高通 QNN 运行时，面向骁龙 NPU（Hexagon HTP）用户。
+   - **`Sudongzai-v0.4.0-standard-arm64.apk`**：移除 QNN 运行库（体积减半以上），面向天玑 / 麒麟 / 猎户座 / 安卓模拟器用户。
+2. 首次启动会进入 **4 步式新手引导向导**，自动完成悬浮窗、免 Root 触控与模型准备：
+   - **免 Root 主力模式（推荐）**：启动并授权 Shizuku，可在应用内一键执行 `appops` 免录屏弹窗授权。
+   - **零调试兜底模式**：开启「速冻仔」无障碍触控服务（适合模拟器/平板轻度体验）。
+   - **Root 进阶增强（可选）**：已 Root 设备可在设置页展开启用内核级 `/dev/uinput` 零断触混流；运行期间 1.5 秒内连按 3 次音量下键可随时急停并释放物理触控（急停后不会自动重连）。
+3. **隐私与联网说明**：应用零遥测、零后台上报；`INTERNET` 权限仅用于用户主动在应用内拉取官方开源模型清单 [`models/models.manifest.json`](./models/models.manifest.json) 中的 `.onnx` 文件（附强制 SHA-256 校验）。
 
 ### 2. 导入检测模型
 
@@ -98,11 +102,11 @@ python tools/export_qnn_models.py --input autofightv13.onnx --outdir dist \
 git clone https://github.com/neverclover/Sudongzai.git
 cd Sudongzai
 
-# 运行 JVM 单元测试
-./gradlew testDebugUnitTest
+# 运行标准版与 QNN 版 JVM 单元测试
+./gradlew testStandardDebugUnitTest testQnnDebugUnitTest
 
-# 构建 arm64-v8a Debug APK (输出至 app/build/outputs/apk/debug/)
-./gradlew assembleDebug
+# 分别构建 standard（精简版）与 qnn（骁龙 NPU 版）arm64-v8a Debug APK
+./gradlew assembleStandardDebug assembleQnnDebug
 ```
 
 目录结构：

@@ -1,0 +1,68 @@
+{
+  "schemaVersion": 1,
+  "upstreamProject": "MaaEnd (https://github.com/MaaEnd/MaaEnd)",
+  "license": "GNU AGPL-3.0",
+  "baseRawUrl": "https://raw.githubusercontent.com/neverclover/Sudongzai/main/models/",
+  "models": [
+    {
+      "id": "autofightv13_640x320_qnn_w8a16",
+      "fileName": "autofightv13_640x320_qnn_w8a16.onnx",
+      "displayName": "v13 · 640×320 QNN W8A16（骁龙 NPU 推荐）",
+      "variant": "QNN_W8A16",
+      "inputW": 640,
+      "inputH": 320,
+      "sizeBytes": 9880588,
+      "sha256": "880db55a1e023172f32edcffbf58cf89673e59613b002f1c3deefc05cc44d06c",
+      "recommendedBackends": ["QNN_HTP", "AUTO"],
+      "description": "面向 19.5:9 / 20:9 / 21:9 宽屏骁龙设备，Hexagon NPU 极速低功耗首选（约 9.4 MB）。"
+    },
+    {
+      "id": "autofightv13_640x320_fp16",
+      "fileName": "autofightv13_640x320_fp16.onnx",
+      "displayName": "v13 · 640×320 FP16（通用 GPU / 模拟器推荐）",
+      "variant": "FP16",
+      "inputW": 640,
+      "inputH": 320,
+      "sizeBytes": 18972227,
+      "sha256": "303b8b0b9d473d1941ccada6c69cea7ff829a687a3df8f8b31ed409eac5691c4",
+      "recommendedBackends": ["WEBGPU", "QNN_GPU", "NNAPI", "CPU_XNNPACK", "AUTO"],
+      "description": "面向宽屏非骁龙机型、天玑/麒麟及安卓模拟器，WebGPU / NNAPI 兼容性最佳（约 18.1 MB）。"
+    },
+    {
+      "id": "autofightv13_640x384_qnn_w8a16",
+      "fileName": "autofightv13_640x384_qnn_w8a16.onnx",
+      "displayName": "v13 · 640×384 QNN W8A16（16:9 平板 / 骁龙 NPU）",
+      "variant": "QNN_W8A16",
+      "inputW": 640,
+      "inputH": 384,
+      "sizeBytes": 9888988,
+      "sha256": "c43aadeac15f3810ccb805b8b7acbe0793ea4e84c598ab5b8ed8a5ca2c640667",
+      "recommendedBackends": ["QNN_HTP", "AUTO"],
+      "description": "面向 16:9 / 16:10 比例平板与骁龙设备的 Hexagon NPU 量化模型（约 9.4 MB）。"
+    },
+    {
+      "id": "autofightv13_640x384_fp16",
+      "fileName": "autofightv13_640x384_fp16.onnx",
+      "displayName": "v13 · 640×384 FP16（16:9 平板 / 模拟器通用）",
+      "variant": "FP16",
+      "inputW": 640,
+      "inputH": 384,
+      "sizeBytes": 18979943,
+      "sha256": "fcc8466c3b2d78f890dd5f705067765b6f9cfd1ca5544ccff8e74206eb629b7d",
+      "recommendedBackends": ["WEBGPU", "QNN_GPU", "NNAPI", "CPU_XNNPACK", "AUTO"],
+      "description": "面向 16:9 / 16:10 比例平板及模拟器的半精度通用模型（约 18.1 MB）。"
+    },
+    {
+      "id": "autofightv13_fp32_orig",
+      "fileName": "autofightv13.onnx",
+      "displayName": "v13 · 640×640 FP32（MaaEnd 原版兜底）",
+      "variant": "FP32",
+      "inputW": 640,
+      "inputH": 640,
+      "sizeBytes": 37960805,
+      "sha256": "84e3322e37a475e8729132d5f0b3c212b669f09e686df9ec2c8788c1d139572d",
+      "recommendedBackends": ["CPU_XNNPACK", "WEBGPU"],
+      "description": "上游 MaaEnd 原始动态 FP32 权重，体积较大但适合全比例兼容校验（约 36.2 MB）。"
+    }
+  ]
+}

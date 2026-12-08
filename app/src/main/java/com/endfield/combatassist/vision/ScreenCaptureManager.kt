@@ -12,6 +12,7 @@ import android.os.HandlerThread
 import android.view.Display
 import android.view.Surface
 import android.view.WindowManager
+import com.endfield.combatassist.util.fullDisplayBounds
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.atomic.AtomicBoolean
@@ -21,7 +22,7 @@ import kotlin.math.roundToInt
 class ScreenCaptureManager(
     private val context: Context,
     private val projection: MediaProjection,
-) {
+) : FrameSource {
     data class ScreenMetrics(
         val screenW: Int,
         val screenH: Int,
@@ -44,7 +45,7 @@ class ScreenCaptureManager(
     private var lastMetricsCheckMs: Long = 0L
 
     @Volatile
-    var metrics: ScreenMetrics = readScreenMetrics()
+    override var metrics: ScreenMetrics = readScreenMetrics()
         private set
 
     private val running = AtomicBoolean(false)
@@ -70,9 +71,9 @@ class ScreenCaptureManager(
         }
     }
 
-    fun isRunning(): Boolean = running.get()
+    override fun isRunning(): Boolean = running.get()
 
-    fun start(): Unit = synchronized(captureLock) {
+    override fun start(): Unit = synchronized(captureLock) {
         if (!running.compareAndSet(false, true)) return
         val thread = HandlerThread("ScreenCapture").apply { start() }
         val h = Handler(thread.looper)
@@ -128,15 +129,23 @@ class ScreenCaptureManager(
 
         if (current.capW != prev.capW || current.capH != prev.capH || current.densityDpi != prev.densityDpi) {
             val oldReader = imageReader
-            vd.surface = null
-            imageReader = null
-            runCatching { oldReader?.close() }
-            vd.resize(current.capW, current.capH, current.densityDpi)
-            val newReader = ImageReader.newInstance(current.capW, current.capH, PixelFormat.RGBA_8888, 3)
-            handler?.let { h -> newReader.setOnImageAvailableListener({ frameSignal.trySend(Unit) }, h) }
-            imageReader = newReader
-            vd.surface = newReader.surface
-            return true
+            var newReader: ImageReader? = null
+            try {
+                vd.surface = null
+                imageReader = null
+                runCatching { oldReader?.close() }
+                vd.resize(current.capW, current.capH, current.densityDpi)
+                newReader = ImageReader.newInstance(current.capW, current.capH, PixelFormat.RGBA_8888, 3)
+                handler?.let { h -> newReader.setOnImageAvailableListener({ frameSignal.trySend(Unit) }, h) }
+                imageReader = newReader
+                vd.surface = newReader.surface
+                return true
+            } catch (_: Throwable) {
+                runCatching { newReader?.close() }
+                imageReader = null
+                stop()
+                return false
+            }
         }
         return false
     }
@@ -145,7 +154,11 @@ class ScreenCaptureManager(
      * Acquires the latest hardware-scaled frame, copies/normalizes pixels into detector's buffer
      * while holding captureLock, closes Image immediately, then executes ONNX inference lock-free.
      */
-    fun detectLatestFrame(detector: OnnxDetector, confThreshold: Float): OnnxDetector.DetectResult? {
+    override suspend fun detectLatestFrame(
+        detector: VisionDetector,
+        confThreshold: Float,
+        maskNormRect: FloatArray?,
+    ): OnnxDetector.DetectResult? {
         var imgW = 0
         var imgH = 0
         var prepErr = 0
@@ -170,6 +183,7 @@ class ScreenCaptureManager(
                     height = imgH,
                     rowStride = plane.rowStride,
                     pixelStride = plane.pixelStride,
+                    maskNormRect = maskNormRect,
                 )
             } catch (_: IllegalStateException) {
                 return null
@@ -186,13 +200,13 @@ class ScreenCaptureManager(
         return detector.runPrepared(imgW, imgH, confThreshold)
     }
 
-    suspend fun awaitNextFrame(timeoutMs: Long) {
+    override suspend fun awaitNextFrame(timeoutMs: Long) {
         withTimeoutOrNull(timeoutMs) {
             frameSignal.receive()
         }
     }
 
-    fun stop(): Unit = synchronized(captureLock) {
+    override fun stop(): Unit = synchronized(captureLock) {
         if (!running.compareAndSet(true, false)) return
         runCatching { displayManager?.unregisterDisplayListener(displayListener) }
         runCatching { projection.unregisterCallback(projectionCallback) }
@@ -219,7 +233,7 @@ class ScreenCaptureManager(
             else -> 0
         }
 
-        val bounds = wm?.maximumWindowMetrics?.bounds
+        val bounds = wm?.fullDisplayBounds()
         val mode = defaultDisplay?.mode
         val (w, h) = resolveOrientedDimensions(
             boundsW = bounds?.width() ?: 0,

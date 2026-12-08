@@ -13,14 +13,14 @@ val touchMixerOutDir = layout.buildDirectory.dir("generated/touchMixerJniLibs")
 android {
     namespace = "com.endfield.combatassist"
     compileSdk = 37
-    ndkVersion = "29.0.13599879"
+    ndkVersion = providers.gradleProperty("sudongzai.ndkVersion").orElse("29.0.13599879").get()
 
     defaultConfig {
         applicationId = "com.endfield.combatassist"
         minSdk = 29
         targetSdk = 36
-        versionCode = 8
-        versionName = "0.3.1"
+        versionCode = 10
+        versionName = "0.4.0"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
@@ -34,7 +34,27 @@ android {
         }
     }
 
+    flavorDimensions += "runtime"
+    productFlavors {
+        create("standard") {
+            dimension = "runtime"
+            buildConfigField("boolean", "QNN_INCLUDED", "false")
+            buildConfigField("String", "RUNTIME_FLAVOR", "\"standard\"")
+        }
+        create("qnn") {
+            dimension = "runtime"
+            buildConfigField("boolean", "QNN_INCLUDED", "true")
+            buildConfigField("String", "RUNTIME_FLAVOR", "\"qnn\"")
+        }
+    }
+
     buildTypes {
+        debug {
+            if (providers.gradleProperty("fieldtest").map { it.toBoolean() }.getOrElse(false)) {
+                applicationIdSuffix = ".fieldtest"
+                versionNameSuffix = "-fieldtest"
+            }
+        }
         release {
             isMinifyEnabled = false
             proguardFiles(
@@ -115,7 +135,7 @@ val buildTouchMixer by tasks.registering(Exec::class) {
     val srcFile = layout.projectDirectory.file("src/main/cpp/touch_mixer.cpp")
     val outFile = touchMixerOutDir.map { it.file("arm64-v8a/libtouch_mixer.so") }
     val ndkVer = android.ndkVersion
-    inputs.file(srcFile)
+    inputs.files(srcFile, layout.projectDirectory.file("src/main/cpp/emergency_stop_key.h"))
     outputs.file(outFile)
 
     doFirst {
@@ -149,7 +169,7 @@ tasks.named("preBuild") {
     dependsOn(buildTouchMixer)
 }
 
-tasks.matching { it.name == "mergeDebugJniLibFolders" || it.name == "mergeReleaseJniLibFolders" }.configureEach {
+tasks.matching { it.name.startsWith("merge") && it.name.endsWith("JniLibFolders") }.configureEach {
     dependsOn(buildTouchMixer)
 }
 
@@ -168,8 +188,8 @@ dependencies {
     implementation(libs.androidx.datastore.preferences)
     implementation(libs.kotlinx.serialization.json)
     implementation(libs.onnxruntime.android)
-    implementation(libs.onnxruntime.android.qnn)
-    implementation(libs.qnn.runtime)
+    "qnnImplementation"(libs.onnxruntime.android.qnn)
+    "qnnImplementation"(libs.qnn.runtime)
     implementation(libs.shizuku.api)
     implementation(libs.shizuku.provider)
     implementation(libs.libsu.core)

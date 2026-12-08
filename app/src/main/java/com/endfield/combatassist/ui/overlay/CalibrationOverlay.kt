@@ -20,6 +20,11 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import com.endfield.combatassist.model.ButtonKey
 import com.endfield.combatassist.model.CalibrationProfile
+import com.endfield.combatassist.observability.AppError
+import com.endfield.combatassist.observability.AppLogger
+import com.endfield.combatassist.observability.ErrorCode
+import com.endfield.combatassist.util.fullDisplayBounds
+import java.util.Locale
 import kotlin.math.hypot
 
 class CalibrationOverlay(
@@ -71,7 +76,7 @@ class CalibrationOverlay(
 
             val canvasView = CalibrationCanvasView(context, profile) { key, nx, ny ->
                 profile = profile.withPoint(key, nx, ny)
-                infoText.text = String.format("%s: (%.3f, %.3f)", key.displayName, nx, ny)
+                infoText.text = String.format(Locale.US, "%s: (%.3f, %.3f)", key.displayName, nx, ny)
             }
             container.addView(
                 canvasView,
@@ -94,10 +99,13 @@ class CalibrationOverlay(
                 infoText.text = "已恢复自适应默认键位"
             }
             val btnCancel = makeButton("取消", Color.rgb(185, 28, 28)) {
+                dismiss()
                 onCancel()
             }
             val btnSave = makeButton("保存", Color.rgb(16, 185, 129)) {
-                onSave(profile)
+                val snapshot = profile
+                dismiss()
+                onSave(snapshot)
             }
 
             val barParams = FrameLayout.LayoutParams(
@@ -110,8 +118,19 @@ class CalibrationOverlay(
             topBar.addView(btnSave)
             container.addView(topBar, barParams)
 
-            wm.addView(container, layoutParams)
-            rootView = container
+            runCatching {
+                wm.addView(container, layoutParams)
+                rootView = container
+            }.onFailure { err ->
+                AppLogger.logError(
+                    AppError(
+                        code = ErrorCode.OVERLAY_PERMISSION_MISSING,
+                        module = "CalibrationOverlay",
+                        detail = err.message ?: err.javaClass.simpleName,
+                        cause = err,
+                    ),
+                )
+            }
         }
     }
 
@@ -155,18 +174,16 @@ class CalibrationOverlay(
         private val screenLoc = IntArray(2)
 
         private fun resolvePhysicalBounds(): Triple<Float, Float, Pair<Float, Float>> {
-            val fullW: Float
-            val fullH: Float
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                val b = context.getSystemService(WindowManager::class.java)?.maximumWindowMetrics?.bounds
-                fullW = (b?.width() ?: width).toFloat().coerceAtLeast(1f)
-                fullH = (b?.height() ?: height).toFloat().coerceAtLeast(1f)
-            } else {
-                fullW = width.toFloat().coerceAtLeast(1f)
-                fullH = height.toFloat().coerceAtLeast(1f)
+            val bounds = context.getSystemService(WindowManager::class.java)?.fullDisplayBounds()
+            var bw = (bounds?.width() ?: width).coerceAtLeast(1)
+            var bh = (bounds?.height() ?: height).coerceAtLeast(1)
+            if (width > 0 && height > 0 && (bw >= bh) != (width >= height)) {
+                val tmp = bw
+                bw = bh
+                bh = tmp
             }
             getLocationOnScreen(screenLoc)
-            return Triple(fullW, fullH, screenLoc[0].toFloat() to screenLoc[1].toFloat())
+            return Triple(bw.toFloat(), bh.toFloat(), screenLoc[0].toFloat() to screenLoc[1].toFloat())
         }
 
         private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {

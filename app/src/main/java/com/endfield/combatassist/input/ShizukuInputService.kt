@@ -6,6 +6,7 @@ import android.view.InputDevice
 import android.view.InputEvent
 import android.view.MotionEvent
 import java.lang.reflect.Method
+import java.util.concurrent.TimeUnit
 import kotlin.system.exitProcess
 
 /**
@@ -21,6 +22,7 @@ class ShizukuInputService : IShizukuInputService.Stub() {
         const val ACTION_UP = 2
         private const val MAX_SLOTS = 6
         private const val POINTER_ID_BASE = 10
+        private val PACKAGE_NAME_REGEX = Regex("^[A-Za-z0-9_.]+$")
     }
 
     private data class SlotPointer(
@@ -54,7 +56,9 @@ class ShizukuInputService : IShizukuInputService.Stub() {
                 imgClass.getMethod("getInstance").invoke(null)
             }
             val inj = instance.javaClass.getMethod("injectInputEvent", InputEvent::class.java, Int::class.javaPrimitiveType)
-            val setDisp = InputEvent::class.java.getMethod("setDisplayId", Int::class.javaPrimitiveType)
+            val setDisp = runCatching {
+                InputEvent::class.java.getMethod("setDisplayId", Int::class.javaPrimitiveType)
+            }.getOrNull()
             managerObj = instance
             injectMethod = inj
             setDisplayIdMethod = setDisp
@@ -119,6 +123,32 @@ class ShizukuInputService : IShizukuInputService.Stub() {
         sendEvent(now, MotionEvent.ACTION_CANCEL, -1)
         active.clear()
     }
+
+    override fun grantAppOps(packageName: String): Boolean {
+        if (!PACKAGE_NAME_REGEX.matches(packageName)) return false
+        return runAppOpsCommand(packageName, "PROJECT_MEDIA") &&
+            runAppOpsCommand(packageName, "SYSTEM_ALERT_WINDOW")
+    }
+
+    private fun runAppOpsCommand(packageName: String, op: String): Boolean = runCatching {
+        val proc = ProcessBuilder("appops", "set", packageName, op, "allow")
+            .redirectErrorStream(true)
+            .start()
+        try {
+            runCatching { proc.outputStream.close() }
+            val finished = proc.waitFor(5L, TimeUnit.SECONDS)
+            if (!finished) {
+                proc.destroyForcibly()
+                return false
+            }
+            runCatching { proc.inputStream.use { it.readBytes() } }
+            proc.exitValue() == 0
+        } finally {
+            runCatching { proc.inputStream.close() }
+            runCatching { proc.errorStream.close() }
+            runCatching { proc.outputStream.close() }
+        }
+    }.getOrDefault(false)
 
     override fun destroy() {
         releaseAll()

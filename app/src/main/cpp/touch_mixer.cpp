@@ -11,7 +11,10 @@
 //   - Also watches hardware KEY_VOLUMEDOWN (ungrabbed): 3 rapid presses within 1500 ms
 //     triggers immediate safe shutdown and ungrab.
 
+#include "emergency_stop_key.h"
+
 #include <linux/input.h>
+#include <unordered_map>
 #include <linux/uinput.h>
 #include <sys/epoll.h>
 #include <sys/ioctl.h>
@@ -130,13 +133,14 @@ bool probeTouchDevice(const std::string& path, PhysTouchInfo& out) {
     return true;
 }
 
-std::vector<int> openVolumeKeyDevices() {
+std::vector<int> openVolumeKeyDevices(const std::string& excludePath) {
     std::vector<int> fds;
     DIR* dir = opendir("/dev/input");
     if (!dir) return fds;
     while (dirent* ent = readdir(dir)) {
         if (std::strncmp(ent->d_name, "event", 5) != 0) continue;
         std::string path = std::string("/dev/input/") + ent->d_name;
+        if (!excludePath.empty() && path == excludePath) continue;
         int fd = open(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
         if (fd < 0) continue;
         uint8_t evBits[(EV_MAX + 7) / 8] = {};
@@ -145,6 +149,8 @@ std::vector<int> openVolumeKeyDevices() {
             testBit(evBits, EV_KEY) &&
             ioctl(fd, EVIOCGBIT(EV_KEY, sizeof(keyBits)), keyBits) >= 0 &&
             testBit(keyBits, KEY_VOLUMEDOWN)) {
+            int clk = CLOCK_MONOTONIC;
+            ioctl(fd, EVIOCSCLOCKID, &clk);
             fds.push_back(fd);
         } else {
             close(fd);
@@ -286,9 +292,31 @@ public:
     }
 
     void handlePhysicalEvent(const input_event& ev) {
+        if (ev.type == EV_SYN && ev.code == SYN_DROPPED) {
+            bool anyReleased = false;
+            for (int i = 0; i < kPhysMaxSlots; ++i) {
+                if (physSlots_[i].active) {
+                    physSlots_[i].active = false;
+                    physSlots_[i].rawTrackingId = -1;
+                    physSlots_[i].trackingId = -1;
+                    selectSlot(i);
+                    emitEvent(EV_ABS, ABS_MT_TRACKING_ID, -1);
+                    anyReleased = true;
+                }
+            }
+            if (anyReleased) {
+                syncBtnTouch();
+                emitEvent(EV_SYN, SYN_REPORT, 0);
+            }
+            physFrameDirty_ = false;
+            return;
+        }
         if (ev.type == EV_ABS) {
             if (ev.code == ABS_MT_SLOT) {
-                physCurrentSlot_ = std::clamp<int>(ev.value, 0, kPhysMaxSlots - 1);
+                physCurrentSlot_ = ev.value;
+                return;
+            }
+            if (physCurrentSlot_ < 0 || physCurrentSlot_ >= kPhysMaxSlots) {
                 return;
             }
             if (ev.code == ABS_MT_TRACKING_ID) {
@@ -346,7 +374,8 @@ public:
         }
     }
 
-    void mapNormalizedToPanel(float nx, float ny, int rotationDeg, int32_t& outX, int32_t& outY) const {
+    bool mapNormalizedToPanel(float nx, float ny, int rotationDeg, int32_t& outX, int32_t& outY) const {
+        if (!std::isfinite(nx) || !std::isfinite(ny)) return false;
         nx = std::clamp(nx, 0.0f, 1.0f);
         ny = std::clamp(ny, 0.0f, 1.0f);
         float px = nx;
@@ -371,19 +400,23 @@ public:
         if (flipX_) px = 1.0f - px;
         if (flipY_) py = 1.0f - py;
 
-        outX = phys_.x.min + static_cast<int32_t>(std::lround(px * (phys_.x.max - phys_.x.min)));
-        outY = phys_.y.min + static_cast<int32_t>(std::lround(py * (phys_.y.max - phys_.y.min)));
+        const double spanX = static_cast<double>(phys_.x.max) - static_cast<double>(phys_.x.min);
+        const double spanY = static_cast<double>(phys_.y.max) - static_cast<double>(phys_.y.min);
+        outX = static_cast<int32_t>(std::llround(static_cast<double>(phys_.x.min) + static_cast<double>(px) * spanX));
+        outY = static_cast<int32_t>(std::llround(static_cast<double>(phys_.y.min) + static_cast<double>(py) * spanY));
+        return true;
     }
 
     void aiDown(int aiSlot, float nx, float ny, int rotationDeg, int64_t releaseAtMs) {
         if (aiSlot < 0 || aiSlot >= kAiSlotCount) return;
         int32_t x = 0, y = 0;
-        mapNormalizedToPanel(nx, ny, rotationDeg, x, y);
+        if (!mapNormalizedToPanel(nx, ny, rotationDeg, x, y)) return;
 
         auto& s = aiSlots_[aiSlot];
         const int uSlot = kAiSlotBase + aiSlot;
         selectSlot(uSlot);
         if (s.active) {
+            s.active = false;
             emitEvent(EV_ABS, ABS_MT_TRACKING_ID, -1);
             syncBtnTouch();
             emitEvent(EV_SYN, SYN_REPORT, 0);
@@ -419,7 +452,7 @@ public:
         auto& s = aiSlots_[aiSlot];
         if (!s.active) return;
         int32_t x = 0, y = 0;
-        mapNormalizedToPanel(nx, ny, rotationDeg, x, y);
+        if (!mapNormalizedToPanel(nx, ny, rotationDeg, x, y)) return;
         s.x = x;
         s.y = y;
         selectSlot(kAiSlotBase + aiSlot);
@@ -545,29 +578,53 @@ int main(int argc, char** argv) {
         fcntl(STDIN_FILENO, F_SETFL, stdinFlags | O_NONBLOCK);
     }
 
+    // Set up the input and parent-death watches before taking exclusive input.
+    int epfd = epoll_create1(EPOLL_CLOEXEC);
+    auto addEpoll = [epfd](int fd, uint32_t events) {
+        if (epfd < 0) return false;
+        epoll_event ev{};
+        ev.events = events;
+        ev.data.fd = fd;
+        return epoll_ctl(epfd, EPOLL_CTL_ADD, fd, &ev) == 0;
+    };
+    int physClk = CLOCK_MONOTONIC;
+    ioctl(phys.fd, EVIOCSCLOCKID, &physClk);
+    std::vector<int> volFds = openVolumeKeyDevices(phys.path);
+    std::unordered_map<int, EmergencyStopKey> stopKeys;
+    bool volumeWatch = false;
+    for (int fd : volFds) {
+        if (addEpoll(fd, EPOLLIN)) {
+            stopKeys.emplace(fd, EmergencyStopKey{});
+            volumeWatch = true;
+        }
+    }
+    auto cleanupFds = [&](bool ungrab) {
+        if (epfd >= 0) close(epfd);
+        for (int vfd : volFds) {
+            if (vfd >= 0) close(vfd);
+        }
+        volFds.clear();
+        if (ungrab) ioctl(phys.fd, EVIOCGRAB, 0);
+        close(phys.fd);
+        ioctl(ufd, UI_DEV_DESTROY);
+        close(ufd);
+    };
+    if (epfd < 0 || !addEpoll(phys.fd, EPOLLIN) ||
+        !addEpoll(STDIN_FILENO, EPOLLIN | EPOLLHUP | EPOLLERR | EPOLLRDHUP) || !volumeWatch) {
+        std::fprintf(stderr, "{\"status\":\"error\",\"message\":\"input or emergency-stop monitoring unavailable\"}\n");
+        std::fflush(stderr);
+        cleanupFds(false);
+        return 3;
+    }
+
     // Wait briefly so Android InputManager registers the virtual touchscreen before grabbing physical.
     usleep(150000);
     if (ioctl(phys.fd, EVIOCGRAB, 1) < 0) {
         std::fprintf(stderr, "{\"status\":\"error\",\"message\":\"EVIOCGRAB failed: %s\"}\n", std::strerror(errno));
         std::fflush(stderr);
-        ioctl(ufd, UI_DEV_DESTROY);
-        close(ufd);
-        close(phys.fd);
+        cleanupFds(false);
         return 4;
     }
-
-    std::vector<int> volFds = openVolumeKeyDevices();
-
-    int epfd = epoll_create1(EPOLL_CLOEXEC);
-    auto addEpoll = [epfd](int fd, uint32_t events) {
-        epoll_event ev{};
-        ev.events = events;
-        ev.data.fd = fd;
-        epoll_ctl(epfd, EPOLL_CTL_ADD, fd, &ev);
-    };
-    addEpoll(phys.fd, EPOLLIN);
-    addEpoll(STDIN_FILENO, EPOLLIN | EPOLLHUP | EPOLLERR | EPOLLRDHUP);
-    for (int vfd : volFds) addEpoll(vfd, EPOLLIN);
 
     std::printf(
         "{\"status\":\"ready\",\"phys\":\"%s\",\"name\":\"%s\",\"minX\":%d,\"maxX\":%d,\"minY\":%d,\"maxY\":%d}\n",
@@ -577,8 +634,15 @@ int main(int argc, char** argv) {
 
     TouchMixer mixer(phys, ufd, swapAxes, flipX, flipY);
     std::string cmdBuffer;
-    std::vector<int64_t> volPressTimestamps;
+    stopKeys.emplace(phys.fd, EmergencyStopKey{});
     bool running = true;
+    bool emergencyStop = false;
+    auto checkEmergencyKey = [&](int sourceFd, const input_event& ev) {
+        if (stopKeys[sourceFd].observe(ev)) {
+            emergencyStop = true;
+            running = false;
+        }
+    };
 
     std::array<epoll_event, 16> events{};
     while (running && !g_signal_stop) {
@@ -592,15 +656,27 @@ int main(int argc, char** argv) {
         const int64_t currentMs = nowMs();
         mixer.processExpiredTaps(currentMs);
 
-        for (int i = 0; i < nfds; ++i) {
+        for (int i = 0; i < nfds && running; ++i) {
             const int fd = events[i].data.fd;
             const uint32_t mask = events[i].events;
 
-            if (fd == STDIN_FILENO) {
-                if (mask & (EPOLLHUP | EPOLLERR | EPOLLRDHUP)) {
+            if (mask & (EPOLLHUP | EPOLLERR | EPOLLRDHUP)) {
+                if (fd == STDIN_FILENO || fd == phys.fd) {
                     running = false;
                     break;
                 }
+                // Hot-unplugged auxiliary volume-key peripheral (e.g. Bluetooth headset): detach safely (H-P7).
+                epoll_ctl(epfd, EPOLL_CTL_DEL, fd, nullptr);
+                stopKeys.erase(fd);
+                for (int& vfd : volFds) {
+                    if (vfd == fd) {
+                        close(vfd);
+                        vfd = -1;
+                    }
+                }
+                continue;
+            }
+            if (fd == STDIN_FILENO) {
                 if (mask & EPOLLIN) {
                     char rx[1024];
                     while (true) {
@@ -614,6 +690,9 @@ int main(int argc, char** argv) {
                                 running = false;
                             }
                             break;
+                        }
+                        if (cmdBuffer.size() + static_cast<size_t>(n) > 65536) {
+                            cmdBuffer.clear();
                         }
                         cmdBuffer.append(rx, static_cast<size_t>(n));
                         size_t nl = std::string::npos;
@@ -648,34 +727,24 @@ int main(int argc, char** argv) {
                 }
             } else if (fd == phys.fd) {
                 input_event buf[64];
-                while (true) {
+                while (running) {
                     const ssize_t n = read(phys.fd, buf, sizeof(buf));
                     if (n <= 0) break;
                     const size_t cnt = static_cast<size_t>(n) / sizeof(input_event);
-                    for (size_t k = 0; k < cnt; ++k) {
+                    for (size_t k = 0; k < cnt && running; ++k) {
+                        checkEmergencyKey(phys.fd, buf[k]);
                         mixer.handlePhysicalEvent(buf[k]);
                     }
                 }
             } else {
                 // Emergency kill switch: 3 rapid Volume-Down presses within 1.5s.
                 input_event kbuf[16];
-                while (true) {
+                while (running) {
                     const ssize_t n = read(fd, kbuf, sizeof(kbuf));
                     if (n <= 0) break;
                     const size_t cnt = static_cast<size_t>(n) / sizeof(input_event);
-                    for (size_t k = 0; k < cnt; ++k) {
-                        if (kbuf[k].type == EV_KEY && kbuf[k].code == KEY_VOLUMEDOWN && kbuf[k].value == 1) {
-                            const int64_t t = nowMs();
-                            volPressTimestamps.push_back(t);
-                            volPressTimestamps.erase(
-                                std::remove_if(volPressTimestamps.begin(), volPressTimestamps.end(),
-                                               [t](int64_t ts) { return t - ts > 1500; }),
-                                volPressTimestamps.end()
-                            );
-                            if (volPressTimestamps.size() >= 3) {
-                                running = false;
-                            }
-                        }
+                    for (size_t k = 0; k < cnt && running; ++k) {
+                        checkEmergencyKey(fd, kbuf[k]);
                     }
                 }
             }
@@ -683,11 +752,10 @@ int main(int argc, char** argv) {
     }
 
     mixer.releaseAllAi();
-    close(epfd);
-    for (int vfd : volFds) close(vfd);
-    ioctl(phys.fd, EVIOCGRAB, 0);
-    close(phys.fd);
-    ioctl(ufd, UI_DEV_DESTROY);
-    close(ufd);
+    cleanupFds(true);
+    if (emergencyStop) {
+        std::puts("{\"status\":\"emergency_stop\"}");
+        std::fflush(stdout);
+    }
     return 0;
 }

@@ -3,8 +3,9 @@ package com.endfield.combatassist.model
 import kotlinx.serialization.Serializable
 
 enum class InputBackendType(val label: String) {
-    ROOT_TOUCH_MIXER("Root 零断触代理 (推荐)"),
-    SHIZUKU_INJECT("Shizuku 注入 (备选)"),
+    SHIZUKU_INJECT("Shizuku 注入 (免 Root 推荐)"),
+    ACCESSIBILITY_GESTURE("无障碍服务 (免调试兜底)"),
+    ROOT_TOUCH_MIXER("Root 零断触代理 (进阶增强)"),
     VISUAL_ONLY("纯视觉调试 (不点击)"),
 }
 
@@ -55,6 +56,7 @@ data class CombatConfig(
     val tapJitterMs: Int = 10,
     val showDebugBoxes: Boolean = false,
     val forceCombatActive: Boolean = false,
+    val showEndAxisHud: Boolean = true,
 ) {
     fun skillModes(): List<SkillMode> = listOf(skillMode1, skillMode2, skillMode3, skillMode4)
 }

@@ -19,6 +19,7 @@ object NativeVision {
         targetH: Int,
         fillPadding: Boolean,
         outLetterboxMeta: FloatArray,
+        maskNormRect: FloatArray? = null,
     )
 
     external fun nativeDecodeYolo11(

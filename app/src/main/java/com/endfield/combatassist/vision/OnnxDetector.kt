@@ -1,26 +1,35 @@
 package com.endfield.combatassist.vision
 
+import ai.onnxruntime.OnnxJavaType
 import ai.onnxruntime.OnnxTensor
 import ai.onnxruntime.OrtEnvironment
+import ai.onnxruntime.OrtException
 import ai.onnxruntime.OrtEpDevice
 import ai.onnxruntime.OrtHardwareDevice
 import ai.onnxruntime.OrtProvider
 import ai.onnxruntime.OrtSession
 import ai.onnxruntime.TensorInfo
 import ai.onnxruntime.providers.NNAPIFlags
+import android.os.Build
 import android.system.Os
+import com.endfield.combatassist.BuildConfig
 import com.endfield.combatassist.model.DetectionBox
 import com.endfield.combatassist.model.DetectionLabel
 import com.endfield.combatassist.model.InferenceBackend
+import com.endfield.combatassist.observability.AppLogger
+import com.endfield.combatassist.observability.ErrorCode
 import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
+import java.security.MessageDigest
 import java.util.EnumSet
 
 class OnnxDetector(
     private val nativeLibraryDir: String? = null,
-) : AutoCloseable {
+    private val cacheDir: File? = null,
+    private val enableQnnContextCache: Boolean = true,
+) : VisionDetector {
 
     data class DetectResult(
         val boxes: List<DetectionBox>,
@@ -36,6 +45,8 @@ class OnnxDetector(
         val avgMs: Float,
         val fps: Float,
         val error: String? = null,
+        val p50Ms: Float = 0f,
+        val p95Ms: Float = 0f,
     )
 
     private enum class CandidateEp {
@@ -73,6 +84,9 @@ class OnnxDetector(
         private var qnnInitError: String? = null
 
         private fun ensureQnnDevices(env: OrtEnvironment, nativeLibDir: String?): QnnDevices {
+            if (!BuildConfig.QNN_INCLUDED) {
+                return QnnDevices()
+            }
             synchronized(qnnLock) {
                 if (!nativeLibDir.isNullOrBlank()) {
                     runCatching {
@@ -137,11 +151,10 @@ class OnnxDetector(
     }
 
     private val env: OrtEnvironment = OrtEnvironment.getEnvironment()
-    private var session: OrtSession? = null
-    private var inputName: String = "images"
+    private var session: ModelSession? = null
 
     @Volatile
-    var activeBackendTag: String = "-"
+    override var activeBackendTag: String = "-"
         private set
 
     @Volatile
@@ -152,24 +165,16 @@ class OnnxDetector(
     var modelInputH: Int = INPUT_SIZE
         private set
 
-    private var inputFloatBuffer: FloatBuffer = allocateDirectFloatBuffer(3 * INPUT_SIZE * INPUT_SIZE)
-    private var directOutputFallback: FloatBuffer? = null
     private val letterboxMeta = FloatArray(3)
     private val decodeStats = FloatArray(1)
     private var lastPreparedW: Int = 0
     private var lastPreparedH: Int = 0
     private val lock = Any()
 
-    fun loadModel(modelPath: String, backend: InferenceBackend): Result<String> = synchronized(lock) {
+    override fun loadModel(modelPath: String, backend: InferenceBackend): Result<String> = synchronized(lock) {
         runCatching {
             val file = File(modelPath)
             require(file.isFile && file.length() > 0L) { "模型文件不存在: $modelPath" }
-
-            session?.close()
-            session = null
-            activeBackendTag = "-"
-            lastPreparedW = 0
-            lastPreparedH = 0
 
             val xnnThreads = (Runtime.getRuntime().availableProcessors() * 3 / 4).coerceIn(4, 6)
             val available = runCatching { OrtEnvironment.getAvailableProviders() }.getOrElse { emptySet() }
@@ -247,26 +252,74 @@ class OnnxDetector(
                 if (ep == CandidateEp.QNN_GPU_HYBRID && gpuSetupFailed) continue
                 if (!isProviderAvailable(ep, available, qnnDevices)) continue
                 var opts: OrtSession.SessionOptions? = null
-                var created: OrtSession? = null
+                val cacheEntryDir = resolveQnnContextCacheDir(file, ep)
+                val cacheFile = cacheEntryDir?.let { File(it, "model_ctx.onnx") }
+                var usingCachedCtx = false
                 try {
-                    val (builtOpts, tag) = buildSessionOptions(ep, xnnThreads, available, qnnDevices)
+                    usingCachedCtx = cacheFile != null && cacheFile.isFile && cacheFile.length() > 0L
+                    if (cacheEntryDir != null && !usingCachedCtx) {
+                        // Clean any 0-byte or stale partial sidecar files before generating (H-V2).
+                        runCatching { cacheEntryDir.deleteRecursively() }
+                        cacheEntryDir.mkdirs()
+                    }
+                    val loadPath = if (usingCachedCtx) cacheFile!!.absolutePath else file.absolutePath
+                    val (builtOpts, tag) = buildSessionOptions(
+                        ep = ep,
+                        xnnThreads = xnnThreads,
+                        available = available,
+                        qnnDevices = qnnDevices,
+                        qnnContextCacheFile = cacheFile,
+                        generatingCache = cacheFile != null && !usingCachedCtx,
+                    )
                     opts = builtOpts
-                    created = env.createSession(file.absolutePath, builtOpts)
-                    val inName = created.inputNames.firstOrNull() ?: "images"
-                    val (inW, inH) = resolveInputSize(created, inName)
-                    val warmBuf = ensureInputBufferCapacity(inW, inH)
-                    warmupSession(created, inName, warmBuf, inW, inH, frames = 1)
-
-                    session = created
-                    created = null
-                    inputName = inName
-                    modelInputW = inW
-                    modelInputH = inH
-                    activeBackendTag = tag
+                    val candidate = try {
+                        openModelSession(loadPath, builtOpts)
+                    } catch (cachedErr: Throwable) {
+                        if (usingCachedCtx && cacheEntryDir != null) {
+                            runCatching { cacheEntryDir.deleteRecursively() }
+                            AppLogger.warn(
+                                module = "OnnxDetector",
+                                message = "Corrupted QNN context cache deleted; recompiling",
+                                code = ErrorCode.QNN_CACHE_CORRUPTED,
+                                fields = mapOf("cacheDir" to cacheEntryDir.name, "err" to cachedErr.message),
+                            )
+                            runCatching { builtOpts.close() }
+                            usingCachedCtx = false
+                            val (freshOpts, _) = buildSessionOptions(
+                                ep = ep,
+                                xnnThreads = xnnThreads,
+                                available = available,
+                                qnnDevices = qnnDevices,
+                                qnnContextCacheFile = null,
+                                generatingCache = false,
+                            )
+                            opts = freshOpts
+                            openModelSession(file.absolutePath, freshOpts)
+                        } else {
+                            if (!usingCachedCtx && cacheEntryDir != null) {
+                                // Delete partially generated cache directory on warmup/shape failure (H-V2).
+                                runCatching { cacheEntryDir.deleteRecursively() }
+                            }
+                            throw cachedErr
+                        }
+                    }
+                    if (cacheEntryDir != null && !usingCachedCtx && cacheFile != null && cacheFile.isFile) {
+                        pruneQnnContextCaches(cacheEntryDir.parentFile)
+                    }
+                    val old = session
+                    session = candidate
+                    modelInputW = candidate.width
+                    modelInputH = candidate.height
+                    activeBackendTag = if (usingCachedCtx) "$tag(Cache)" else tag
                     lastPreparedW = 0
                     lastPreparedH = 0
-                    return@runCatching tag
+                    letterboxMeta[0] = 0f
+                    old?.close()
+                    return@runCatching activeBackendTag
                 } catch (t: Throwable) {
+                    if (!usingCachedCtx && cacheEntryDir != null) {
+                        runCatching { cacheEntryDir.deleteRecursively() }
+                    }
                     lastErr = t
                     if (ep == CandidateEp.QNN_HTP_STRICT) {
                         htpSetupFailed = isBackendSetupFailure(t)
@@ -274,7 +327,6 @@ class OnnxDetector(
                     if (ep == CandidateEp.QNN_GPU_STRICT) {
                         gpuSetupFailed = isBackendSetupFailure(t)
                     }
-                    runCatching { created?.close() }
                 } finally {
                     runCatching { opts?.close() }
                 }
@@ -283,22 +335,22 @@ class OnnxDetector(
         }
     }
 
-    fun isLoaded(): Boolean = session != null
+    override fun isLoaded(): Boolean = synchronized(lock) { session != null }
 
     /**
      * Converts a locked ImageReader RGBA frame into the reusable NCHW FloatBuffer.
      * Callers may close Image and release capture locks immediately after this returns.
      */
-    fun prepareFromRgba(
+    override fun prepareFromRgba(
         rgbaBuffer: ByteBuffer,
         width: Int,
         height: Int,
         rowStride: Int,
         pixelStride: Int,
+        maskNormRect: FloatArray?,
     ): Int = synchronized(lock) {
-        if (session == null) return -100
+        val active = session ?: return -100
         rgbaBuffer.rewind()
-        inputFloatBuffer.clear()
         val fillPadding = width != lastPreparedW || height != lastPreparedH
 
         NativeVision.nativeRgbaToYoloTensor(
@@ -307,11 +359,12 @@ class OnnxDetector(
             height = height,
             rowStride = rowStride,
             pixelStride = pixelStride,
-            outNchwBuffer = inputFloatBuffer,
-            targetW = modelInputW,
-            targetH = modelInputH,
+            outNchwBuffer = active.input,
+            targetW = active.width,
+            targetH = active.height,
             fillPadding = fillPadding,
             outLetterboxMeta = letterboxMeta,
+            maskNormRect = maskNormRect,
         )
         if (letterboxMeta[0] <= 0f) {
             lastPreparedW = 0
@@ -323,77 +376,71 @@ class OnnxDetector(
         return 0
     }
 
-    fun runPrepared(srcW: Int, srcH: Int, confThreshold: Float): DetectResult = synchronized(lock) {
+    override fun runPrepared(srcW: Int, srcH: Int, confThreshold: Float): DetectResult = synchronized(lock) {
         val activeSession = session ?: return DetectResult(emptyList(), 0f, srcW, srcH, errorCode = -100)
         if (letterboxMeta[0] <= 0f) {
             val code = letterboxMeta[0].toInt().takeIf { it != 0 } ?: -1
             return DetectResult(emptyList(), 0f, srcW, srcH, errorCode = code)
         }
-        inputFloatBuffer.rewind()
-
-        val inputShape = longArrayOf(1L, 3L, modelInputH.toLong(), modelInputW.toLong())
-        OnnxTensor.createTensor(env, inputFloatBuffer, inputShape).use { tensor ->
-            activeSession.run(mapOf(inputName to tensor)).use { results ->
-                val outTensor = results[0] as? OnnxTensor
-                    ?: return DetectResult(emptyList(), 0f, srcW, srcH, errorCode = -101)
-                val shape = outTensor.info.shape
-                if (shape.size != 3 || shape[0] != 1L || shape[1] < 5L || shape[2] <= 0L) {
-                    return DetectResult(emptyList(), 0f, srcW, srcH, errorCode = -101)
-                }
-                val numClasses = (shape[1] - 4L).toInt()
-                val numAnchors = shape[2].toInt()
-                val rawBuf = outTensor.floatBuffer
-                val directBuf = ensureDirectFloatBuffer(rawBuf, shape[1].toInt() * numAnchors)
-
-                decodeStats[0] = 0f
-                val decodeThreshold = minOf(confThreshold, DODGE_MIN_CONF)
-                val packed = NativeVision.nativeDecodeYolo11(
-                    outputBuffer = directBuf,
-                    numClasses = numClasses,
-                    numAnchors = numAnchors,
-                    confThreshold = decodeThreshold,
-                    iouThreshold = IOU_THRESHOLD,
-                    scale = letterboxMeta[0],
-                    padLeft = letterboxMeta[1],
-                    padTop = letterboxMeta[2],
-                    srcW = srcW,
-                    srcH = srcH,
-                    outStats = decodeStats,
-                )
-
-                val stat = decodeStats[0]
-                if (stat < 0f) {
-                    return DetectResult(emptyList(), 0f, srcW, srcH, errorCode = stat.toInt())
-                }
-
-                val count = packed.size / 6
-                val boxes = ArrayList<DetectionBox>(count)
-                for (i in 0 until count) {
-                    val base = i * 6
-                    val label = DetectionLabel.fromIndex(packed[base].toInt()) ?: continue
-                    val score = packed[base + 1]
-                    val minRequired = when (label) {
-                        DetectionLabel.ENEMY_ATTACK_GROUND_DODGE -> minOf(confThreshold, 0.24f)
-                        DetectionLabel.ENEMY_DODGE -> minOf(confThreshold, 0.26f)
-                        DetectionLabel.ENEMY_ATTACK_GROUND_CHARGING,
-                        DetectionLabel.ENEMY_ACCUMULATING_POWER -> minOf(confThreshold, 0.28f)
-                        else -> confThreshold
-                    }
-                    if (score < minRequired) continue
-                    boxes.add(
-                        DetectionBox(
-                            label = label,
-                            score = score,
-                            nx1 = packed[base + 2],
-                            ny1 = packed[base + 3],
-                            nx2 = packed[base + 4],
-                            ny2 = packed[base + 5],
-                        )
-                    )
-                }
-                return DetectResult(boxes, stat, srcW, srcH, errorCode = 0)
-            }
+        return activeSession.run { output, anchors ->
+            decodeOutput(output, anchors, srcW, srcH, confThreshold)
         }
+    }
+
+    private fun decodeOutput(
+        directBuf: FloatBuffer,
+        numAnchors: Int,
+        srcW: Int,
+        srcH: Int,
+        confThreshold: Float,
+    ): DetectResult {
+        decodeStats[0] = 0f
+        val decodeThreshold = minOf(confThreshold, DODGE_MIN_CONF)
+        val packed = NativeVision.nativeDecodeYolo11(
+            outputBuffer = directBuf,
+            numClasses = DetectionLabel.entries.size,
+            numAnchors = numAnchors,
+            confThreshold = decodeThreshold,
+            iouThreshold = IOU_THRESHOLD,
+            scale = letterboxMeta[0],
+            padLeft = letterboxMeta[1],
+            padTop = letterboxMeta[2],
+            srcW = srcW,
+            srcH = srcH,
+            outStats = decodeStats,
+        )
+
+        val stat = decodeStats[0]
+        if (stat < 0f) {
+            return DetectResult(emptyList(), 0f, srcW, srcH, errorCode = stat.toInt())
+        }
+
+        val count = packed.size / 6
+        val boxes = ArrayList<DetectionBox>(count)
+        for (i in 0 until count) {
+            val base = i * 6
+            val label = DetectionLabel.fromIndex(packed[base].toInt()) ?: continue
+            val score = packed[base + 1]
+            val minRequired = when (label) {
+                DetectionLabel.ENEMY_ATTACK_GROUND_DODGE -> minOf(confThreshold, 0.24f)
+                DetectionLabel.ENEMY_DODGE -> minOf(confThreshold, 0.26f)
+                DetectionLabel.ENEMY_ATTACK_GROUND_CHARGING,
+                DetectionLabel.ENEMY_ACCUMULATING_POWER -> minOf(confThreshold, 0.28f)
+                else -> confThreshold
+            }
+            if (score < minRequired) continue
+            boxes.add(
+                DetectionBox(
+                    label = label,
+                    score = score,
+                    nx1 = packed[base + 2],
+                    ny1 = packed[base + 3],
+                    nx2 = packed[base + 4],
+                    ny2 = packed[base + 5],
+                )
+            )
+        }
+        return DetectResult(boxes, stat, srcW, srcH, errorCode = 0)
     }
 
     fun detectFromRgba(
@@ -415,7 +462,7 @@ class OnnxDetector(
      * Benchmarks Hexagon QNN HTP, Adreno QNN GPU, WebGPU, NNAPI (FP16), and CPU XNNPACK independently
      * without cross-EP fallback so the user can compare true hardware latency and pick the fastest backend.
      */
-    fun benchmarkAll(modelPath: String): List<BenchmarkEntry> = synchronized(lock) {
+    override fun benchmarkAll(modelPath: String): List<BenchmarkEntry> = synchronized(lock) {
         val file = File(modelPath)
         require(file.isFile && file.length() > 0L) { "模型文件不存在: $modelPath" }
 
@@ -423,24 +470,32 @@ class OnnxDetector(
         val available = runCatching { OrtEnvironment.getAvailableProviders() }.getOrElse { emptySet() }
         val qnnDevices = ensureQnnDevices(env, nativeLibraryDir)
 
-        val targets = listOf(
-            InferenceBackend.QNN_HTP to listOf(
-                CandidateEp.QNN_HTP_SHMEM_STRICT,
-                CandidateEp.QNN_HTP_STRICT,
-                CandidateEp.QNN_HTP_HYBRID,
-            ),
-            InferenceBackend.QNN_GPU to listOf(
-                CandidateEp.QNN_GPU_STRICT,
-                CandidateEp.QNN_GPU_HYBRID,
-            ),
-            InferenceBackend.WEBGPU to listOf(
-                CandidateEp.WEBGPU_NHWC_GC,
-                CandidateEp.WEBGPU_NHWC,
-                CandidateEp.WEBGPU,
-            ),
-            InferenceBackend.NNAPI to listOf(CandidateEp.NNAPI_FP16_NO_CPU),
-            InferenceBackend.CPU_XNNPACK to listOf(CandidateEp.XNNPACK),
-        )
+        val targets = buildList {
+            if (BuildConfig.QNN_INCLUDED) {
+                add(
+                    InferenceBackend.QNN_HTP to listOf(
+                        CandidateEp.QNN_HTP_SHMEM_STRICT,
+                        CandidateEp.QNN_HTP_STRICT,
+                        CandidateEp.QNN_HTP_HYBRID,
+                    ),
+                )
+                add(
+                    InferenceBackend.QNN_GPU to listOf(
+                        CandidateEp.QNN_GPU_STRICT,
+                        CandidateEp.QNN_GPU_HYBRID,
+                    ),
+                )
+            }
+            add(
+                InferenceBackend.WEBGPU to listOf(
+                    CandidateEp.WEBGPU_NHWC_GC,
+                    CandidateEp.WEBGPU_NHWC,
+                    CandidateEp.WEBGPU,
+                ),
+            )
+            add(InferenceBackend.NNAPI to listOf(CandidateEp.NNAPI_FP16_NO_CPU))
+            add(InferenceBackend.CPU_XNNPACK to listOf(CandidateEp.XNNPACK))
+        }
 
         val entries = ArrayList<BenchmarkEntry>(targets.size)
         for ((backend, chain) in targets) {
@@ -475,28 +530,27 @@ class OnnxDetector(
                 continue
             }
             var opts: OrtSession.SessionOptions? = null
-            var tempSession: OrtSession? = null
+            var tempSession: ModelSession? = null
             try {
                 val (builtOpts, tag) = buildSessionOptions(ep, xnnThreads, available, qnnDevices)
                 opts = builtOpts
-                tempSession = env.createSession(modelPath, builtOpts)
-                val inName = tempSession.inputNames.firstOrNull() ?: "images"
-                val (inW, inH) = resolveInputSize(tempSession, inName)
-                val benchBuf = allocateDirectFloatBuffer(3 * inW * inH)
-
-                warmupSession(tempSession, inName, benchBuf, inW, inH, frames = 3)
-                val timedFrames = 6
-                val inputShape = longArrayOf(1L, 3L, inH.toLong(), inW.toLong())
-                val t0 = System.nanoTime()
-                for (i in 0 until timedFrames) {
-                    benchBuf.rewind()
-                    OnnxTensor.createTensor(env, benchBuf, inputShape).use { tensor ->
-                        tempSession.run(mapOf(inName to tensor)).use { }
-                    }
+                val candidate = openModelSession(modelPath, builtOpts)
+                tempSession = candidate
+                // Opening already ran one validated frame. Use the same I/O path as live inference.
+                repeat(4) { candidate.run { _, _ -> Unit } }
+                val samples = LongArray(30) {
+                    val start = System.nanoTime()
+                    candidate.run { _, _ -> Unit }
+                    System.nanoTime() - start
                 }
-                val avgMs = ((System.nanoTime() - t0) / 1_000_000.0f) / timedFrames
-                val fps = if (avgMs > 0.1f) 1000f / avgMs else 0f
-                return BenchmarkEntry(backend, tag, avgMs, fps, error = null)
+                samples.sort()
+                val avgMs = (samples.average() / 1_000_000.0).toFloat()
+                val fps = if (avgMs > 0f) 1000f / avgMs else 0f
+                return BenchmarkEntry(
+                    backend, tag, avgMs, fps,
+                    p50Ms = samples[(samples.size * 50 + 99) / 100 - 1] / 1_000_000f,
+                    p95Ms = samples[(samples.size * 95 + 99) / 100 - 1] / 1_000_000f,
+                )
             } catch (t: Throwable) {
                 lastError = t.message ?: t.javaClass.simpleName
                 if (ep == CandidateEp.QNN_HTP_STRICT) {
@@ -539,11 +593,35 @@ class OnnxDetector(
         CandidateEp.CPU -> true
     }
 
+    private fun resolveQnnContextCacheDir(modelFile: File, ep: CandidateEp): File? {
+        if (!BuildConfig.QNN_INCLUDED || !enableQnnContextCache || cacheDir == null) return null
+        if (ep != CandidateEp.QNN_HTP_SHMEM_STRICT && ep != CandidateEp.QNN_HTP_STRICT) return null
+        val root = File(cacheDir, "qnn_ctx").apply { mkdirs() }
+        val keyMaterial = "${modelFile.name}|${modelFile.length()}|${modelFile.lastModified()}|" +
+            "${Build.FINGERPRINT}|${BuildConfig.VERSION_CODE}|${ep.name}|qnn_ctx_v1"
+        val hash = MessageDigest.getInstance("SHA-256")
+            .digest(keyMaterial.toByteArray(Charsets.UTF_8))
+            .take(8)
+            .joinToString("") { "%02x".format(it) }
+        return File(root, "ctx_$hash")
+    }
+
+    private fun pruneQnnContextCaches(ctxRoot: File?) {
+        val dirs = ctxRoot?.listFiles { f -> f.isDirectory && f.name.startsWith("ctx_") }
+            ?.sortedByDescending { it.lastModified() }
+            ?: return
+        if (dirs.size > 4) {
+            dirs.drop(4).forEach { runCatching { it.deleteRecursively() } }
+        }
+    }
+
     private fun buildSessionOptions(
         ep: CandidateEp,
         xnnThreads: Int,
         available: Set<OrtProvider>,
         qnnDevices: QnnDevices,
+        qnnContextCacheFile: File? = null,
+        generatingCache: Boolean = false,
     ): Pair<OrtSession.SessionOptions, String> {
         val opts = OrtSession.SessionOptions()
         try {
@@ -581,6 +659,13 @@ class OnnxDetector(
                         if (ep == CandidateEp.QNN_HTP_SHMEM_STRICT) "3" else "2"
                     if (ep == CandidateEp.QNN_HTP_SHMEM_STRICT) {
                         qnnOpts["enable_htp_shared_memory_allocator"] = "1"
+                    }
+                    if (qnnContextCacheFile != null && generatingCache) {
+                        runCatching {
+                            opts.addConfigEntry("ep.context_enable", "1")
+                            opts.addConfigEntry("ep.context_embed_mode", "0")
+                            opts.addConfigEntry("ep.context_file_path", qnnContextCacheFile.absolutePath)
+                        }
                     }
                     opts.addExecutionProvider(selected, qnnOpts)
                     if (ep != CandidateEp.QNN_HTP_HYBRID) {
@@ -701,67 +786,116 @@ class OnnxDetector(
         }
     }
 
-    private fun resolveInputSize(sess: OrtSession, inName: String): Pair<Int, Int> {
-        val info = sess.inputInfo[inName]?.info as? TensorInfo
-        val shape = info?.shape
-        if (shape != null && shape.size == 4) {
-            val h = shape[2].toInt()
-            val w = shape[3].toInt()
-            if (w in 128..1920 && h in 128..1920) {
-                return w to h
+    private fun openModelSession(path: String, options: OrtSession.SessionOptions): ModelSession {
+        val ort = env.createSession(path, options)
+        var candidate: ModelSession? = null
+        try {
+            val name = ort.inputNames.singleOrNull() ?: error("模型需要单个图像输入")
+            val info = ort.inputInfo[name]?.info as? TensorInfo ?: error("图像输入必须为张量")
+            require(info.type == OnnxJavaType.FLOAT) { "模型输入必须为 FP32" }
+            val (width, height) = DetectorShape.inputDimensions(info.shape)
+            val outputName = ort.outputNames.firstOrNull() ?: error("模型缺少检测输出")
+            val out = ort.outputInfo[outputName]?.info as? TensorInfo ?: error("检测输出必须为张量")
+            require(out.type == OnnxJavaType.FLOAT) {
+                "模型的检测输出必须为 FP32 浮点张量（当前: ${out.type}）"
             }
-        }
-        return INPUT_SIZE to INPUT_SIZE
-    }
-
-    private fun warmupSession(
-        sess: OrtSession,
-        inName: String,
-        buf: FloatBuffer,
-        inW: Int,
-        inH: Int,
-        frames: Int,
-    ) {
-        val inputShape = longArrayOf(1L, 3L, inH.toLong(), inW.toLong())
-        for (i in 0 until frames) {
-            buf.rewind()
-            OnnxTensor.createTensor(env, buf, inputShape).use { tensor ->
-                sess.run(mapOf(inName to tensor)).use { }
-            }
+            DetectorShape.validateOutput(out.shape, allowDynamic = true)
+            val model = ModelSession(ort, name, outputName, width, height)
+            candidate = model
+            model.warmup(out)
+            return model
+        } catch (failure: Throwable) {
+            if (candidate == null) runCatching { ort.close() } else candidate.close()
+            throw failure
         }
     }
 
-    private fun ensureInputBufferCapacity(inW: Int, inH: Int): FloatBuffer {
-        val requiredFloats = 3 * inW * inH
-        if (inputFloatBuffer.capacity() != requiredFloats) {
-            inputFloatBuffer = allocateDirectFloatBuffer(requiredFloats)
+    private inner class ModelSession(
+        private val ort: OrtSession,
+        inputName: String,
+        private val outputName: String,
+        val width: Int,
+        val height: Int,
+    ) : AutoCloseable {
+        val input = allocateDirectFloatBuffer(3 * width * height)
+        private val inputTensor = OnnxTensor.createTensor(env, input, longArrayOf(1, 3, height.toLong(), width.toLong()))
+        private val inputs = mapOf(inputName to inputTensor)
+        private val outputs = setOf(outputName)
+        private var pinnedOutputs: Map<String, OnnxTensor> = emptyMap()
+        private var pinnedBuffer: FloatBuffer? = null
+        private var pinnedAnchors = 0
+        private var copyBuffer: FloatBuffer? = null
+
+        fun warmup(info: TensorInfo) {
+            // Match the letterbox background during the synthetic dry run.
+            val row = FloatArray(3 * width) { 114f / 255f }
+            repeat(height) { input.put(row) }
+            input.rewind()
+            val shape = info.shape
+            if (info.type == OnnxJavaType.FLOAT && shape.all { it > 0 }) {
+                val anchors = shape[2].toInt()
+                val buffer = allocateDirectFloatBuffer(DetectorShape.channels * anchors)
+                val tensor = OnnxTensor.createTensor(env, buffer, shape)
+                val binding = mapOf(outputName to tensor)
+                try {
+                    ort.run(inputs, binding).close()
+                } catch (_: OrtException) {
+                    // Some EPs can return this output only in their own allocation.
+                    tensor.close()
+                    run { data, _ -> validateWarmup(data) }
+                    return
+                } catch (failure: Throwable) {
+                    tensor.close()
+                    throw failure
+                }
+                pinnedOutputs = binding
+                pinnedBuffer = buffer
+                pinnedAnchors = anchors
+                validateWarmup(buffer)
+            } else {
+                run { data, _ -> validateWarmup(data) }
+            }
         }
-        inputFloatBuffer.clear()
-        return inputFloatBuffer
+
+        private fun validateWarmup(data: FloatBuffer) {
+            for (i in 0 until data.limit()) {
+                require(data.get(i).isFinite()) { "模型预热产生了非有限检测值" }
+            }
+        }
+
+        inline fun <T> run(read: (FloatBuffer, Int) -> T): T {
+            val pinned = pinnedBuffer
+            if (pinned != null) {
+                ort.run(inputs, pinnedOutputs).use { return read(pinned, pinnedAnchors) }
+            }
+            ort.run(inputs, outputs).use { result ->
+                val tensor = result[0] as? OnnxTensor ?: error("模型检测输出必须为张量")
+                val shape = tensor.info.shape
+                DetectorShape.validateOutput(shape, allowDynamic = false)
+                val raw = tensor.floatBuffer ?: error("无法读取模型的浮点检测输出")
+                val anchors = shape[2].toInt()
+                if (raw.isDirect) return read(raw, anchors)
+                val size = DetectorShape.channels * anchors
+                val buffer = copyBuffer?.takeIf { it.capacity() >= size }
+                    ?: allocateDirectFloatBuffer(size).also { copyBuffer = it }
+                buffer.clear()
+                buffer.put(raw)
+                buffer.flip()
+                return read(buffer, anchors)
+            }
+        }
+
+        override fun close() {
+            runCatching { pinnedOutputs[outputName]?.close() }
+            runCatching { inputTensor.close() }
+            runCatching { ort.close() }
+        }
     }
 
     private fun allocateDirectFloatBuffer(floatCount: Int): FloatBuffer = ByteBuffer
         .allocateDirect(floatCount * Float.SIZE_BYTES)
         .order(ByteOrder.nativeOrder())
         .asFloatBuffer()
-
-    private fun ensureDirectFloatBuffer(src: FloatBuffer, floatCount: Int): FloatBuffer {
-        if (src.isDirect) {
-            src.rewind()
-            return src
-        }
-        val existing = directOutputFallback
-        val buf = if (existing != null && existing.capacity() >= floatCount) {
-            existing
-        } else {
-            allocateDirectFloatBuffer(floatCount).also { directOutputFallback = it }
-        }
-        buf.clear()
-        src.rewind()
-        buf.put(src)
-        buf.rewind()
-        return buf
-    }
 
     override fun close() = synchronized(lock) {
         runCatching { session?.close() }

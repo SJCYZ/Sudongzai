@@ -1,103 +1,152 @@
 package com.endfield.combatassist.data
 
-import android.content.Context
-import android.net.Uri
-import android.provider.OpenableColumns
+import java.io.BufferedInputStream
 import java.io.File
+import java.io.FilterInputStream
 import java.io.InputStream
+import java.io.OutputStream
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+import java.security.DigestOutputStream
+import java.security.MessageDigest
 import java.util.zip.ZipInputStream
 
+/**
+ * Atomic SHA-256 model extractor with strict decompression byte & entry limits (C8)
+ * and ZIP magic-byte sniffing + multi-variant ONNX archive support (H-V6).
+ */
 object ModelImporter {
-
-    private const val ONNX_ENTRY_SUFFIX = "autofightv13.onnx"
+    private const val ONNX_ENTRY_PREFIX = "autofightv13"
     private const val PI_ZIP_ENTRY = "assets/pi.zip"
+    const val MAX_MODEL_BYTES: Long = 128L * 1024L * 1024L
+    private const val MAX_ZIP_ENTRIES: Int = 4096
 
-    data class ImportResult(
-        val success: Boolean,
-        val outputPath: String? = null,
-        val sizeBytes: Long = 0L,
-        val message: String,
+    data class StagedModel(
+        val file: File,
+        val sha256: String,
+        val extractedEntryName: String?,
     )
 
-    fun importFromUri(context: Context, uri: Uri): ImportResult {
-        val displayName = resolveDisplayName(context, uri)
-        val destDir = File(context.filesDir, "models").apply { mkdirs() }
-        val destFile = File(destDir, "autofightv13.onnx")
-        val tmpFile = File(destDir, "autofightv13.onnx.tmp")
+    internal fun stageModel(
+        input: InputStream,
+        fileNameHint: String?,
+        directory: File,
+        maxBytes: Long = MAX_MODEL_BYTES,
+        validate: (File) -> Unit,
+    ): File = stageModelWithMeta(input, fileNameHint, directory, maxBytes, validate).file
 
-        return runCatching {
-            context.contentResolver.openInputStream(uri)?.use { input ->
-                val ok = importFromStream(input, displayName, tmpFile)
-                if (!ok) {
-                    tmpFile.delete()
-                    return@runCatching ImportResult(
-                        success = false,
-                        message = "未在所选文件中找到 $ONNX_ENTRY_SUFFIX（支持直接选 .onnx 或 MaaEnd APK / pi.zip）",
-                    )
+    internal fun stageModelWithMeta(
+        input: InputStream,
+        fileNameHint: String?,
+        directory: File,
+        maxBytes: Long = MAX_MODEL_BYTES,
+        validate: (File) -> Unit,
+    ): StagedModel {
+        val stagingFile = File.createTempFile("import-", ".tmp", directory)
+        try {
+            val digest = MessageDigest.getInstance("SHA-256")
+            var extractedName: String? = null
+            stagingFile.outputStream().use { fileOut ->
+                val output = DigestOutputStream(fileOut, digest)
+                extractedName = extractModel(input, fileNameHint, output, maxBytes)
+                check(extractedName != null) {
+                    "未找到非空的 .onnx 视觉模型（支持 .onnx、ZIP 压缩包或 MaaEnd APK）"
                 }
-            } ?: return@runCatching ImportResult(success = false, message = "无法打开所选文件")
-
-            if (destFile.exists()) destFile.delete()
-            check(tmpFile.renameTo(destFile)) { "保存模型文件失败" }
-
-            ImportResult(
-                success = true,
-                outputPath = destFile.absolutePath,
-                sizeBytes = destFile.length(),
-                message = "模型已导入 (${destFile.length() / (1024 * 1024)} MB)",
+                output.flush()
+                fileOut.fd.sync()
+            }
+            validate(stagingFile)
+            val hash = digest.digest().joinToString("") { "%02x".format(it) }
+            val installed = File(directory, "autofightv13-$hash.onnx")
+            Files.move(
+                stagingFile.toPath(),
+                installed.toPath(),
+                StandardCopyOption.ATOMIC_MOVE,
+                StandardCopyOption.REPLACE_EXISTING,
             )
-        }.getOrElse { e ->
-            tmpFile.delete()
-            ImportResult(success = false, message = "导入失败: ${e.message ?: e.javaClass.simpleName}")
+            return StagedModel(installed, hash, extractedName)
+        } finally {
+            stagingFile.delete()
         }
     }
 
-    /**
-     * Streams a direct .onnx file, a pi.zip archive, or a MaaEnd APK containing assets/pi.zip
-     * without loading the entire archive into memory. Exposed internally for JVM unit testing.
-     */
-    internal fun importFromStream(input: InputStream, fileNameHint: String?, destFile: File): Boolean {
-        val lower = fileNameHint?.lowercase().orEmpty()
-        if (lower.endsWith(".onnx")) {
-            destFile.outputStream().use { out -> input.copyTo(out) }
-            return destFile.length() > 0L
+    /** Extract just the selected model. Returns extracted entry/file name, or null if none found. */
+    private fun extractModel(
+        input: InputStream,
+        fileNameHint: String?,
+        output: OutputStream,
+        maxBytes: Long,
+    ): String? {
+        val buffered = if (input.markSupported()) input else BufferedInputStream(input, 16 * 1024)
+        val isZip = peekIsZipHeader(buffered)
+        if (!isZip || fileNameHint?.endsWith(".onnx", ignoreCase = true) == true) {
+            val written = copyToWithLimit(buffered, output, maxBytes)
+            return if (written > 0L) (fileNameHint ?: "model.onnx") else null
         }
+        val counter = IntArray(1)
+        return extractArchive(buffered, output, allowNested = true, maxBytes = maxBytes, entriesVisited = counter)
+    }
 
-        // Treat anything else (.apk, .zip, or unknown) as a Zip stream first.
-        val zipIn = ZipInputStream(input)
-        while (true) {
-            val entry = zipIn.nextEntry ?: break
-            if (!entry.isDirectory) {
-                val name = entry.name
-                if (name.endsWith(ONNX_ENTRY_SUFFIX, ignoreCase = true)) {
-                    destFile.outputStream().use { out -> zipIn.copyTo(out) }
-                    return destFile.length() > 0L
-                }
-                if (name.equals(PI_ZIP_ENTRY, ignoreCase = true)) {
-                    // Nested assets/pi.zip inside MaaEnd APK.
-                    val nestedZip = ZipInputStream(zipIn)
-                    while (true) {
-                        val inner = nestedZip.nextEntry ?: break
-                        if (!inner.isDirectory && inner.name.endsWith(ONNX_ENTRY_SUFFIX, ignoreCase = true)) {
-                            destFile.outputStream().use { out -> nestedZip.copyTo(out) }
-                            return destFile.length() > 0L
-                        }
+    private fun peekIsZipHeader(stream: InputStream): Boolean {
+        stream.mark(4)
+        val header = ByteArray(4)
+        var read = 0
+        while (read < 4) {
+            val n = stream.read(header, read, 4 - read)
+            if (n < 0) break
+            read += n
+        }
+        stream.reset()
+        return read == 4 &&
+            header[0] == 0x50.toByte() &&
+            header[1] == 0x4B.toByte() &&
+            (header[2] == 0x03.toByte() || header[2] == 0x05.toByte() || header[2] == 0x07.toByte())
+    }
+
+    private fun extractArchive(
+        input: InputStream,
+        output: OutputStream,
+        allowNested: Boolean,
+        maxBytes: Long,
+        entriesVisited: IntArray,
+    ): String? {
+        val borrowed = object : FilterInputStream(input) {
+            override fun close() = Unit
+        }
+        ZipInputStream(borrowed).use { zip ->
+            var entry = zip.nextEntry
+            while (entry != null) {
+                entriesVisited[0]++
+                check(entriesVisited[0] <= MAX_ZIP_ENTRIES) { "压缩包条目过多，已中止解压" }
+                if (!entry.isDirectory) {
+                    val norm = entry.name.replace('\\', '/')
+                    val base = norm.substringAfterLast('/')
+                    val lower = base.lowercase()
+                    if (lower.endsWith(".onnx") && (lower.startsWith(ONNX_ENTRY_PREFIX) || !allowNested)) {
+                        val written = copyToWithLimit(zip, output, maxBytes)
+                        if (written > 0L) return base
                     }
-                    return false
+                    if (allowNested && norm.equals(PI_ZIP_ENTRY, ignoreCase = true)) {
+                        val nested = extractArchive(zip, output, allowNested = false, maxBytes = maxBytes, entriesVisited = entriesVisited)
+                        if (nested != null) return nested
+                    }
                 }
+                entry = zip.nextEntry
             }
         }
-        return false
+        return null
     }
 
-    private fun resolveDisplayName(context: Context, uri: Uri): String? {
-        context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
-            ?.use { cursor ->
-                if (cursor.moveToFirst()) {
-                    val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                    if (idx >= 0) return cursor.getString(idx)
-                }
-            }
-        return uri.lastPathSegment
+    internal fun copyToWithLimit(input: InputStream, output: OutputStream, maxBytes: Long): Long {
+        val buf = ByteArray(32 * 1024)
+        var total = 0L
+        while (true) {
+            val n = input.read(buf)
+            if (n < 0) break
+            total += n
+            check(total <= maxBytes) { "模型体积超出安全上限 (${maxBytes / (1024 * 1024)} MiB)" }
+            output.write(buf, 0, n)
+        }
+        return total
     }
 }

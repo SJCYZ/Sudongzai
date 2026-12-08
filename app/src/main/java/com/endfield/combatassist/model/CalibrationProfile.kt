@@ -50,10 +50,26 @@ data class CalibrationProfile(
         if (screenW <= 0 || screenH <= 0 || screenW <= screenH) {
             return def
         }
-        val x720 = def.nx * 1280f
-        val rightOffsetH = (1280f - x720) / 720f
-        val nx = (1f - rightOffsetH * (screenH.toFloat() / screenW.toFloat())).coerceIn(0.05f, 0.98f)
-        return NormPoint(nx, def.ny)
+        // >= 16:9 landscape phones (16:9, 19.5:9, 20:9, 21:9): right-anchored uniform height scaling.
+        if (screenW.toLong() * 9L >= screenH.toLong() * 16L) {
+            val x720 = def.nx * 1280f
+            val rightOffsetH = (1280f - x720) / 720f
+            val nx = (1f - rightOffsetH * (screenH.toFloat() / screenW.toFloat())).coerceIn(0.05f, 0.98f)
+            return NormPoint(nx, def.ny)
+        }
+        // < 16:9 landscape tablets / unfolded foldables (16:10, 4:3, ~1.2:1): uniform width scaling,
+        // top-anchoring top-right operator cards and bottom-anchoring bottom-right combat controls.
+        val wOverH = screenW.toFloat() / screenH.toFloat()
+        val isTopAnchored = key == ButtonKey.SWITCH_1 ||
+            key == ButtonKey.SWITCH_2 ||
+            key == ButtonKey.SWITCH_3 ||
+            key == ButtonKey.SWITCH_4
+        val ny = if (isTopAnchored) {
+            ((def.ny * 720f / 1280f) * wOverH).coerceIn(0.02f, 0.98f)
+        } else {
+            (1f - (((1f - def.ny) * 720f / 1280f) * wOverH)).coerceIn(0.02f, 0.98f)
+        }
+        return NormPoint(def.nx, ny)
     }
 
     fun withPoint(key: ButtonKey, nx: Float, ny: Float): CalibrationProfile = copy(

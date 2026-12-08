@@ -17,9 +17,12 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.OutlinedButton
@@ -27,6 +30,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -39,6 +43,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import com.endfield.combatassist.input.AccessibilityTouchBackend
+import com.endfield.combatassist.input.NoOpTouchBackend
 import com.endfield.combatassist.input.RootTouchMixerBackend
 import com.endfield.combatassist.input.ShizukuTouchBackend
 import com.endfield.combatassist.input.TouchBackend
@@ -49,39 +55,76 @@ import com.endfield.combatassist.ui.theme.ControlShape
 import com.endfield.combatassist.ui.theme.MetricItem
 import com.endfield.combatassist.ui.theme.SectionCard
 import com.endfield.combatassist.ui.theme.UiColors
+import com.endfield.combatassist.util.fullDisplayBounds
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 @Composable
 fun TouchTestPadScreen(
     selectedBackend: InputBackendType,
+    isWideOrLandscape: Boolean = false,
 ) {
+    key(selectedBackend) {
+        TouchTestPadForBackend(
+            selectedBackend = selectedBackend,
+            isWideOrLandscape = isWideOrLandscape,
+        )
+    }
+}
+
+@Composable
+private fun TouchTestPadForBackend(
+    selectedBackend: InputBackendType,
+    isWideOrLandscape: Boolean,
+) {
+    val allowInjection = selectedBackend != InputBackendType.VISUAL_ONLY
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
     var standaloneBackend by remember { mutableStateOf<TouchBackend?>(null) }
-    var backendStatus by remember { mutableStateOf("未启动独立测试通道") }
+    var startJob by remember { mutableStateOf<Job?>(null) }
+    var burstJob by remember { mutableStateOf<Job?>(null) }
+    var starting by remember { mutableStateOf(false) }
+    var backendStatus by remember {
+        mutableStateOf(if (allowInjection) "未启动独立测试通道" else "仅视觉模式，可手动测试触点")
+    }
     var cancelCount by remember { mutableIntStateOf(0) }
     var maxConcurrentTouches by remember { mutableIntStateOf(0) }
     var testViewRef by remember { mutableStateOf<MultiTouchPadView?>(null) }
 
     DisposableEffect(Unit) {
         onDispose {
-            standaloneBackend?.stop()
+            burstJob?.cancel()
+            startJob?.cancel()
+            val toStop = standaloneBackend
             standaloneBackend = null
+            if (toStop != null) {
+                Thread({ runCatching { toStop.stop() } }, "touch-pad-stop").start()
+            }
         }
     }
 
-    fun activeBackend(): TouchBackend? = AssistRuntimeBus.activeTouchBackend ?: standaloneBackend
+    fun activeBackend(): TouchBackend? = if (allowInjection) {
+        AssistRuntimeBus.activeTouchBackend?.takeIf { it !is NoOpTouchBackend && it.isAlive() }
+            ?: standaloneBackend?.takeIf { it.isAlive() }
+    } else {
+        null
+    }
 
+    @Suppress("DEPRECATION")
     fun readScreenInfo(): Triple<Int, Int, Int> {
         val wm = context.getSystemService(WindowManager::class.java)
-        val b = wm.maximumWindowMetrics.bounds
+        val b = wm?.fullDisplayBounds()
         val display = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            runCatching { context.display }.getOrNull() ?: wm.defaultDisplay
+            runCatching { context.display }.getOrNull() ?: wm?.defaultDisplay
         } else {
-            @Suppress("DEPRECATION")
-            wm.defaultDisplay
+            wm?.defaultDisplay
         }
         val rot = when (display?.rotation) {
             Surface.ROTATION_90 -> 90
@@ -89,7 +132,12 @@ fun TouchTestPadScreen(
             Surface.ROTATION_270 -> 270
             else -> 0
         }
-        return Triple(b.width().coerceAtLeast(1), b.height().coerceAtLeast(1), rot)
+        val metrics = context.resources.displayMetrics
+        return Triple(
+            (b?.width() ?: metrics.widthPixels).coerceAtLeast(1),
+            (b?.height() ?: metrics.heightPixels).coerceAtLeast(1),
+            rot,
+        )
     }
 
     fun targetNormCoords(): Triple<Float, Float, Int> {
@@ -102,16 +150,11 @@ fun TouchTestPadScreen(
         return Triple((px / sw).coerceIn(0.01f, 0.99f), (py / sh).coerceIn(0.01f, 0.99f), rot)
     }
 
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(UiColors.BgMain)
-            .padding(14.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
+    @Composable
+    fun ControlCard() {
         SectionCard(title = "多指零断触测试") {
             Text(
-                text = "左手按住下方左侧区域持续滑动不松手，同时点击测试按钮触发右侧靶心点击，检查断触次数是否为 0。",
+                text = "左手按住画板左侧区域持续滑动不松手，同时点击下方按钮触发右侧靶心点击，观察断触次数是否为 0。",
                 color = UiColors.TextSecondary,
                 fontSize = 12.sp,
                 lineHeight = 17.sp,
@@ -141,27 +184,49 @@ fun TouchTestPadScreen(
 
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Button(
+                    enabled = allowInjection && !starting,
                     onClick = {
-                        if (AssistRuntimeBus.activeTouchBackend != null) {
-                            backendStatus = "正在复用运行中服务通道 (${AssistRuntimeBus.activeTouchBackend?.name})"
+                        val liveSvcBackend = AssistRuntimeBus.activeTouchBackend?.takeIf { it !is NoOpTouchBackend && it.isAlive() }
+                        if (liveSvcBackend != null) {
+                            backendStatus = "正在复用运行中服务通道 (${liveSvcBackend.name})"
                             return@Button
                         }
-                        scope.launch {
-                            standaloneBackend?.stop()
-                            val b: TouchBackend = when (selectedBackend) {
-                                InputBackendType.SHIZUKU_INJECT -> ShizukuTouchBackend(context) {
-                                    val (w, h, _) = readScreenInfo()
-                                    w to h
-                                }
-                                else -> RootTouchMixerBackend(context)
+                        val b: TouchBackend = when (selectedBackend) {
+                            InputBackendType.SHIZUKU_INJECT -> ShizukuTouchBackend(context) {
+                                val (w, h, _) = readScreenInfo()
+                                w to h
                             }
-                            backendStatus = "正在启动 ${b.name}..."
-                            val res = b.start()
-                            if (res.isSuccess) {
-                                standaloneBackend = b
-                                backendStatus = "${b.name} 已就绪（连按3次音量下键可退出）"
-                            } else {
-                                backendStatus = "启动失败: ${res.exceptionOrNull()?.message}"
+                            InputBackendType.ROOT_TOUCH_MIXER -> RootTouchMixerBackend(context)
+                            InputBackendType.ACCESSIBILITY_GESTURE -> AccessibilityTouchBackend {
+                                val (w, h, _) = readScreenInfo()
+                                w to h
+                            }
+                            InputBackendType.VISUAL_ONLY -> return@Button
+                        }
+                        val prev = standaloneBackend
+                        standaloneBackend = b
+                        starting = true
+                        startJob = scope.launch(start = CoroutineStart.UNDISPATCHED) {
+                            var ready = false
+                            try {
+                                if (prev != null) {
+                                    withContext(Dispatchers.IO) { runCatching { prev.stop() } }
+                                }
+                                backendStatus = "正在启动 ${b.name}..."
+                                val res = b.start()
+                                ensureActive()
+                                ready = res.isSuccess
+                                backendStatus = if (ready) {
+                                    "${b.name} 已就绪"
+                                } else {
+                                    "启动失败: ${res.exceptionOrNull()?.message}"
+                                }
+                            } finally {
+                                if (!ready) {
+                                    withContext(NonCancellable + Dispatchers.IO) { runCatching { b.stop() } }
+                                    if (standaloneBackend === b) standaloneBackend = null
+                                }
+                                starting = false
                             }
                         }
                     },
@@ -174,9 +239,15 @@ fun TouchTestPadScreen(
                     Text("启动测试", fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
                 }
                 OutlinedButton(
+                    enabled = allowInjection,
                     onClick = {
-                        standaloneBackend?.stop()
+                        burstJob?.cancel()
+                        startJob?.cancel()
+                        val prev = standaloneBackend
                         standaloneBackend = null
+                        if (prev != null) {
+                            scope.launch(Dispatchers.IO) { runCatching { prev.stop() } }
+                        }
                         backendStatus = "已停止独立测试通道"
                     },
                     shape = ControlShape,
@@ -186,6 +257,7 @@ fun TouchTestPadScreen(
                 }
                 OutlinedButton(
                     onClick = {
+                        testViewRef?.resetCancels()
                         cancelCount = 0
                         maxConcurrentTouches = 0
                     },
@@ -196,12 +268,14 @@ fun TouchTestPadScreen(
                 }
             }
 
+            val canInjectNow = allowInjection && !starting && activeBackend() != null
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedButton(
+                    enabled = canInjectNow,
                     onClick = {
                         val b = activeBackend() ?: return@OutlinedButton
                         val (nx, ny, rot) = targetNormCoords()
-                        b.tap(5, nx, ny, 60, rot)
+                        scope.launch(Dispatchers.IO) { runCatching { b.tap(5, nx, ny, 60, rot) } }
                     },
                     shape = ControlShape,
                     border = BorderStroke(1.dp, UiColors.BorderStrong),
@@ -210,10 +284,11 @@ fun TouchTestPadScreen(
                     Text("单次点击", fontSize = 12.sp)
                 }
                 OutlinedButton(
+                    enabled = canInjectNow,
                     onClick = {
                         val b = activeBackend() ?: return@OutlinedButton
                         val (nx, ny, rot) = targetNormCoords()
-                        b.tap(3, nx, ny, 1500, rot)
+                        scope.launch(Dispatchers.IO) { runCatching { b.tap(5, nx, ny, 1500, rot) } }
                     },
                     shape = ControlShape,
                     border = BorderStroke(1.dp, UiColors.BorderStrong),
@@ -222,12 +297,15 @@ fun TouchTestPadScreen(
                     Text("1.5s 长按", fontSize = 12.sp)
                 }
                 OutlinedButton(
+                    enabled = canInjectNow,
                     onClick = {
                         val b = activeBackend() ?: return@OutlinedButton
-                        scope.launch {
+                        burstJob?.cancel()
+                        burstJob = scope.launch {
                             repeat(5) {
+                                ensureActive()
                                 val (nx, ny, rot) = targetNormCoords()
-                                b.tap(0, nx, ny, 55, rot)
+                                withContext(Dispatchers.IO) { runCatching { b.tap(5, nx, ny, 55, rot) } }
                                 delay(180)
                             }
                         }
@@ -240,11 +318,12 @@ fun TouchTestPadScreen(
                 }
             }
         }
+    }
 
+    @Composable
+    fun TouchCanvas(modifier: Modifier) {
         AndroidView(
-            modifier = Modifier
-                .fillMaxWidth()
-                .weight(1f)
+            modifier = modifier
                 .clip(CardShape)
                 .border(1.dp, UiColors.Border, CardShape),
             factory = { ctx ->
@@ -259,6 +338,45 @@ fun TouchTestPadScreen(
                 ).also { testViewRef = it }
             },
         )
+    }
+
+    if (isWideOrLandscape) {
+        Row(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(UiColors.BgMain)
+                .padding(14.dp),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Column(
+                modifier = Modifier
+                    .weight(0.44f)
+                    .fillMaxHeight()
+                    .verticalScroll(rememberScrollState()),
+            ) {
+                ControlCard()
+            }
+            TouchCanvas(
+                modifier = Modifier
+                    .weight(0.56f)
+                    .fillMaxHeight(),
+            )
+        }
+    } else {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(UiColors.BgMain)
+                .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            ControlCard()
+            TouchCanvas(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f),
+            )
+        }
     }
 }
 
@@ -276,6 +394,11 @@ private class MultiTouchPadView(
 
     private val touches = mutableListOf<ActiveTouch>()
     private var cancels = 0
+
+    fun resetCancels() {
+        cancels = 0
+        invalidate()
+    }
 
     private val bgPaint = Paint().apply { color = Color.rgb(17, 20, 27) }
     private val gridPaint = Paint().apply {

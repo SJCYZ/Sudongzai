@@ -16,12 +16,15 @@ import com.endfield.combatassist.model.ButtonKey
 import com.endfield.combatassist.model.CalibrationProfile
 import com.endfield.combatassist.model.DetectionBox
 import com.endfield.combatassist.model.DetectionLabel
+import com.endfield.combatassist.util.fullDisplayBounds
+import java.util.Locale
 
 class DebugBoxOverlay(context: Context) {
 
     private val wm = context.getSystemService(WindowManager::class.java)
     private val mainHandler = Handler(Looper.getMainLooper())
     private val view = DebugCanvasView(context)
+    @Volatile
     private var attached = false
 
     private val layoutParams = WindowManager.LayoutParams(
@@ -97,6 +100,11 @@ class DebugBoxOverlay(context: Context) {
         setVisible(false)
     }
 
+    fun getHudNormalizedMaskRect(screenW: Int, screenH: Int): FloatArray? {
+        if (!attached || screenW <= 0 || screenH <= 0) return null
+        return view.getHudNormalizedMaskRect(screenW, screenH)
+    }
+
     private class DebugCanvasView(context: Context) : View(context) {
         @Volatile
         private var boxes: List<DetectionBox> = emptyList()
@@ -107,53 +115,54 @@ class DebugBoxOverlay(context: Context) {
         @Volatile
         private var hudText: String = ""
 
-        @Volatile
-        private var lastTapPt: Pair<Float, Float>? = null
+        private data class TapMarker(
+            val point: Pair<Float, Float>,
+            val label: String?,
+            val atMs: Long,
+        )
 
         @Volatile
-        private var lastTapLabel: String? = null
+        private var lastTap: TapMarker? = null
 
         @Volatile
-        private var lastTapAtMs: Long = 0L
+        private var lastHudPixelBounds: IntArray? = null
 
         private val screenLoc = IntArray(2)
 
         private fun resolvePhysicalBounds(): Triple<Float, Float, Pair<Float, Float>> {
-            val fullW: Float
-            val fullH: Float
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                val b = context.getSystemService(WindowManager::class.java)?.maximumWindowMetrics?.bounds
-                fullW = (b?.width() ?: width).toFloat().coerceAtLeast(1f)
-                fullH = (b?.height() ?: height).toFloat().coerceAtLeast(1f)
-            } else {
-                fullW = width.toFloat().coerceAtLeast(1f)
-                fullH = height.toFloat().coerceAtLeast(1f)
+            val bounds = context.getSystemService(WindowManager::class.java)?.fullDisplayBounds()
+            var bw = (bounds?.width() ?: width).coerceAtLeast(1)
+            var bh = (bounds?.height() ?: height).coerceAtLeast(1)
+            if (width > 0 && height > 0 && (bw >= bh) != (width >= height)) {
+                val tmp = bw
+                bw = bh
+                bh = tmp
             }
             getLocationOnScreen(screenLoc)
-            return Triple(fullW, fullH, screenLoc[0].toFloat() to screenLoc[1].toFloat())
+            return Triple(bw.toFloat(), bh.toFloat(), screenLoc[0].toFloat() to screenLoc[1].toFloat())
         }
 
         private val boxPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
-            strokeWidth = 3f
+            strokeWidth = 1.6f
         }
         private val textBgPaint = Paint().apply {
-            color = Color.argb(170, 0, 0, 0)
+            color = Color.argb(110, 10, 14, 20)
             style = Paint.Style.FILL
         }
         private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.WHITE
-            textSize = 26f
+            color = Color.argb(200, 241, 245, 249)
+            textSize = 19f
         }
         private val anchorPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.argb(180, 0, 229, 255)
+            color = Color.argb(115, 56, 189, 248)
             style = Paint.Style.STROKE
-            strokeWidth = 2.5f
+            strokeWidth = 1.5f
         }
         private val tapRipplePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.rgb(57, 255, 20)
             style = Paint.Style.STROKE
-            strokeWidth = 4.5f
+            strokeWidth = 2.5f
         }
         private val rect = RectF()
 
@@ -173,15 +182,14 @@ class DebugBoxOverlay(context: Context) {
         ) {
             boxes = newBoxes
             if (tapPoint != null) {
-                lastTapPt = tapPoint
-                lastTapLabel = tapLabel
-                lastTapAtMs = System.currentTimeMillis()
+                lastTap = TapMarker(tapPoint, tapLabel, System.currentTimeMillis())
             }
             val tagPart = if (backendTag.isNotBlank()) " [$backendTag]" else ""
             hudText = if (errorCode != 0) {
                 "${stateLabel} | ${capW}x${capH} r${rotationDeg}${tagPart} | ERR:${errorCode}"
             } else {
                 String.format(
+                    Locale.US,
                     "%s | %.1f FPS | %dms%s | %dx%d r%d | 框:%d max:%.2f",
                     stateLabel,
                     fps,
@@ -217,18 +225,20 @@ class DebugBoxOverlay(context: Context) {
             val screenWi = fullW.toInt()
             val screenHi = fullH.toInt()
 
-            // Draw aspect-ratio-resolved button anchor markers
+            // Draw minimal crosshair ticks for button anchors (avoids covering skill/operator icons in capture)
             for (key in ButtonKey.entries) {
                 val pt = calibration.resolvedPointOf(key, screenWi, screenHi)
                 val ax = pt.nx * fullW - off.first
                 val ay = pt.ny * fullH - off.second
-                canvas.drawCircle(ax, ay, 18f, anchorPaint)
-                canvas.drawText(key.shortLabel, ax - 14f, ay - 22f, textPaint)
+                canvas.drawLine(ax - 9f, ay, ax + 9f, ay, anchorPaint)
+                canvas.drawLine(ax, ay - 9f, ax, ay + 9f, anchorPaint)
             }
 
-            // Draw live YOLO detections
+            // Draw live YOLO detections; omit opaque text pills inside cramped top-right operator cards
+            // and bottom-center energy pips so Lv.xx, combo rings, and SP bars stay 100% unobstructed.
             for (b in boxes) {
                 boxPaint.color = colorForLabel(b.label)
+                boxPaint.alpha = 145
                 rect.set(
                     b.nx1 * fullW - off.first,
                     b.ny1 * fullH - off.second,
@@ -237,41 +247,81 @@ class DebugBoxOverlay(context: Context) {
                 )
                 canvas.drawRect(rect, boxPaint)
 
-                val tag = "${b.label.name} ${(b.score * 100).toInt()}%"
-                val tw = textPaint.measureText(tag)
-                val top = (rect.top - 30f).coerceAtLeast(0f)
-                canvas.drawRect(rect.left, top, rect.left + tw + 8f, top + 28f, textBgPaint)
-                canvas.drawText(tag, rect.left + 4f, top + 22f, textPaint)
+                val inCrampedOperatorStrip = b.cx >= 0.46f && b.ny1 <= 0.30f
+                val inCrampedEnergyBar = b.cy >= 0.78f && b.cx in 0.28f..0.72f
+                if (!inCrampedOperatorStrip && !inCrampedEnergyBar) {
+                    val tag = shortTagForLabel(b.label)
+                    val tw = textPaint.measureText(tag)
+                    val top = (rect.top - 23f).coerceAtLeast(2f)
+                    canvas.drawRect(rect.left, top, rect.left + tw + 8f, top + 21f, textBgPaint)
+                    canvas.drawText(tag, rect.left + 4f, top + 16f, textPaint)
+                }
             }
 
-            // Draw recent AI tap ripple marker for 450 ms
-            val tap = lastTapPt
-            val tapAge = System.currentTimeMillis() - lastTapAtMs
-            if (tap != null && tapAge in 0L..450L) {
+            // Draw subtle AI tap ripple ring for 450 ms (no opaque banner over skill/ultimate badges)
+            val marker = lastTap
+            val tapAge = if (marker != null) System.currentTimeMillis() - marker.atMs else -1L
+            if (marker != null && tapAge in 0L..450L) {
+                val tap = marker.point
                 val tx = tap.first * fullW - off.first
                 val ty = tap.second * fullH - off.second
-                val alpha = ((1f - tapAge / 450f) * 255f).toInt().coerceIn(40, 255)
+                val alpha = ((1f - tapAge / 450f) * 140f).toInt().coerceIn(25, 140)
                 tapRipplePaint.alpha = alpha
-                val r = 22f + tapAge * 0.08f
+                val r = 20f + tapAge * 0.06f
                 canvas.drawCircle(tx, ty, r, tapRipplePaint)
-                canvas.drawLine(tx - 24f, ty, tx + 24f, ty, tapRipplePaint)
-                canvas.drawLine(tx, ty - 24f, tx, ty + 24f, tapRipplePaint)
-                val lbl = lastTapLabel
-                if (!lbl.isNullOrBlank()) {
-                    val tw = textPaint.measureText(lbl)
-                    val bx = (tx - tw * 0.5f).coerceIn(8f, (w - tw - 16f).coerceAtLeast(8f))
-                    val by = (ty - r - 38f).coerceAtLeast(8f)
-                    canvas.drawRect(bx, by, bx + tw + 12f, by + 30f, textBgPaint)
-                    canvas.drawText(lbl, bx + 6f, by + 23f, textPaint)
-                }
+                canvas.drawLine(tx - 16f, ty, tx + 16f, ty, tapRipplePaint)
+                canvas.drawLine(tx, ty - 16f, tx, ty + 16f, tapRipplePaint)
                 postInvalidateOnAnimation()
             }
 
             if (hudText.isNotEmpty()) {
                 val tw = textPaint.measureText(hudText)
-                canvas.drawRect(24f, 24f, 44f + tw, 64f, textBgPaint)
-                canvas.drawText(hudText, 34f, 52f, textPaint)
+                val hudTop = (h - 42f).coerceAtLeast(8f)
+                val leftPx = (18f + off.first).toInt()
+                val topPx = (hudTop + off.second).toInt()
+                val rightPx = (34f + tw + off.first).toInt()
+                val botPx = (hudTop + 28f + off.second).toInt()
+                lastHudPixelBounds = intArrayOf(leftPx, topPx, rightPx, botPx)
+                canvas.drawRect(18f, hudTop, 34f + tw, hudTop + 28f, textBgPaint)
+                canvas.drawText(hudText, 26f, hudTop + 21f, textPaint)
+            } else {
+                lastHudPixelBounds = null
             }
+        }
+
+        fun getHudNormalizedMaskRect(screenW: Int, screenH: Int): FloatArray? {
+            val b = lastHudPixelBounds ?: return null
+            val margin = 8
+            val nx1 = ((b[0] - margin).toFloat() / screenW.toFloat()).coerceIn(0f, 1f)
+            val ny1 = ((b[1] - margin).toFloat() / screenH.toFloat()).coerceIn(0f, 1f)
+            val nx2 = ((b[2] + margin).toFloat() / screenW.toFloat()).coerceIn(0f, 1f)
+            val ny2 = ((b[3] + margin).toFloat() / screenH.toFloat()).coerceIn(0f, 1f)
+            return if (nx2 > nx1 && ny2 > ny1) floatArrayOf(nx1, ny1, nx2, ny2) else null
+        }
+
+        private fun shortTagForLabel(label: DetectionLabel): String = when (label) {
+            DetectionLabel.CHARACTER_COMBO_ACTIVE -> "连携触发"
+            DetectionLabel.CHARACTER_COMBO_EMPTY -> "连携冷"
+            DetectionLabel.CHARACTER_COMBO_FULL -> "连携满"
+            DetectionLabel.CHARACTER_DIED -> "阵亡"
+            DetectionLabel.CHARACTER_HEALTH_DANGEROUS -> "残血"
+            DetectionLabel.CHARACTER_HEALTH_NORMAL -> "血量"
+            DetectionLabel.CHARACTER_LEVEL -> "等级"
+            DetectionLabel.CHARACTER_SELECT -> "当前"
+            DetectionLabel.END_SKILL_FULL,
+            DetectionLabel.END_SKILL_FULL_ADB -> "大招满"
+            DetectionLabel.ENEMY_ACCUMULATING_POWER -> "蓄力"
+            DetectionLabel.ENEMY_ATTACK_GROUND_CHARGING -> "地面蓄力"
+            DetectionLabel.ENEMY_ATTACK_GROUND_DODGE -> "地面闪避"
+            DetectionLabel.ENEMY_BOSS_HEALTH -> "首领"
+            DetectionLabel.ENEMY_DODGE -> "闪避"
+            DetectionLabel.ENEMY_FACING -> "朝向"
+            DetectionLabel.ENEMY_LOCKED -> "已锁定"
+            DetectionLabel.ENEMY_TARGET -> "目标"
+            DetectionLabel.ENERGY_LEVEL_EMPTY -> "技力空"
+            DetectionLabel.ENERGY_LEVEL_FULL -> "技力满"
+            DetectionLabel.MENU_LIST,
+            DetectionLabel.MENU_OPERATORS -> "顶栏图标"
         }
 
         private fun colorForLabel(label: DetectionLabel): Int = when (label) {
