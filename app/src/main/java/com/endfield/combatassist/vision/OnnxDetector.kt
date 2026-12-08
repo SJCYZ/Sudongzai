@@ -12,6 +12,7 @@ import ai.onnxruntime.TensorInfo
 import ai.onnxruntime.providers.NNAPIFlags
 import android.os.Build
 import android.system.Os
+import com.endfield.combatassist.data.ModelFormat
 import com.endfield.combatassist.BuildConfig
 import com.endfield.combatassist.model.DetectionBox
 import com.endfield.combatassist.model.DetectionLabel
@@ -71,6 +72,8 @@ class OnnxDetector(
     )
 
     companion object {
+        private const val MTK_TAG = "MediaTek-NPU (LiteRT)"
+        private const val LITERT_CPU_TAG = "LiteRT-CPU"
         const val INPUT_SIZE = 640
         const val IOU_THRESHOLD = 0.45f
         const val DODGE_MIN_CONF = 0.24f
@@ -150,8 +153,8 @@ class OnnxDetector(
         }
     }
 
-    private val env: OrtEnvironment = OrtEnvironment.getEnvironment()
-    private var session: ModelSession? = null
+    private val env: OrtEnvironment by lazy { OrtEnvironment.getEnvironment() }
+    private var session: YoloSession? = null
 
     @Volatile
     override var activeBackendTag: String = "-"
@@ -179,15 +182,20 @@ class OnnxDetector(
             val file = File(modelPath)
             require(file.isFile && file.length() > 0L) { "模型文件不存在: $modelPath" }
 
+            if (ModelFormat.detect(file) == ModelFormat.TFLITE) {
+                return@runCatching loadLiteRt(file, backend)
+            }
+
             val xnnThreads = (Runtime.getRuntime().availableProcessors() * 3 / 4).coerceIn(4, 6)
             val available = runCatching { OrtEnvironment.getAvailableProviders() }.getOrElse { emptySet() }
-            val qnnDevices = if (backend != InferenceBackend.NNAPI && backend != InferenceBackend.CPU_XNNPACK) {
+            val qnnDevices = if (backend in setOf(InferenceBackend.AUTO, InferenceBackend.QNN_HTP, InferenceBackend.QNN_GPU, InferenceBackend.WEBGPU)) {
                 ensureQnnDevices(env, nativeLibraryDir)
             } else {
                 QnnDevices()
             }
 
             val candidates = when (backend) {
+                InferenceBackend.MEDIATEK_NPU -> error("天玑 NPU 需要导入 .tflite 检测模型")
                 InferenceBackend.AUTO -> listOf(
                     CandidateEp.QNN_HTP_SHMEM_STRICT,
                     CandidateEp.QNN_HTP_STRICT,
@@ -309,16 +317,7 @@ class OnnxDetector(
                     if (cacheEntryDir != null && !usingCachedCtx && cacheFile != null && cacheFile.isFile) {
                         pruneQnnContextCaches(cacheEntryDir.parentFile)
                     }
-                    val old = session
-                    session = candidate
-                    modelInputW = candidate.width
-                    modelInputH = candidate.height
-                    activeBackendTag = if (usingCachedCtx) "$tag(Cache)" else tag
-                    lastPreparedW = 0
-                    lastPreparedH = 0
-                    letterboxMeta[0] = 0f
-                    old?.close()
-                    return@runCatching activeBackendTag
+                    return@runCatching activate(candidate, if (usingCachedCtx) "$tag(Cache)" else tag)
                 } catch (t: Throwable) {
                     if (!usingCachedCtx && cacheEntryDir != null) {
                         runCatching { cacheEntryDir.deleteRecursively() }
@@ -338,10 +337,47 @@ class OnnxDetector(
         }
     }
 
+    private fun activate(candidate: YoloSession, tag: String): String {
+        val old = session
+        session = candidate
+        modelInputW = candidate.width
+        modelInputH = candidate.height
+        activeBackendTag = tag
+        lastPreparedW = 0
+        lastPreparedH = 0
+        letterboxMeta[0] = 0f
+        old?.close()
+        return tag
+    }
+
+    private fun loadLiteRt(file: File, backend: InferenceBackend): String {
+        if (backend == InferenceBackend.MEDIATEK_NPU) {
+            return activate(openLiteRt(file, npu = true), MTK_TAG)
+        }
+        require(backend == InferenceBackend.AUTO || backend == InferenceBackend.CPU_XNNPACK) {
+            "此 .tflite 模型支持天玑 NPU、自动或 CPU 后端"
+        }
+        if (backend == InferenceBackend.AUTO && MediaTekDevice.isCandidate()) {
+            try {
+                return activate(openLiteRt(file, npu = true), MTK_TAG)
+            } catch (e: Exception) {
+                AppLogger.warn("LiteRT", "天玑 NPU 初始化失败，切换 LiteRT CPU: ${e.message}")
+            } catch (e: LinkageError) {
+                AppLogger.warn("LiteRT", "天玑 NPU 运行库加载失败，切换 LiteRT CPU: ${e.message}")
+            }
+        }
+        return activate(openLiteRt(file, npu = false), LITERT_CPU_TAG)
+    }
+
+    private fun openLiteRt(file: File, npu: Boolean): YoloSession {
+        require(!npu || MediaTekDevice.isCandidate()) { "天玑 NPU 需要 Android 12+ 联发科设备" }
+        return LiteRtYoloSession.open(file, nativeLibraryDir, cacheDir, npu)
+    }
+
     override fun isLoaded(): Boolean = synchronized(lock) { session != null }
 
     /**
-     * Converts a locked ImageReader RGBA frame into the reusable NCHW FloatBuffer.
+     * Converts a locked ImageReader RGBA frame into the active session’s reusable RGB tensor.
      * Callers may close Image and release capture locks immediately after this returns.
      */
     override fun prepareFromRgba(
@@ -362,7 +398,8 @@ class OnnxDetector(
             height = height,
             rowStride = rowStride,
             pixelStride = pixelStride,
-            outNchwBuffer = active.input,
+            outTensorBuffer = active.input,
+            interleaved = active is LiteRtYoloSession,
             targetW = active.width,
             targetH = active.height,
             fillPadding = fillPadding,
@@ -469,6 +506,20 @@ class OnnxDetector(
         val file = File(modelPath)
         require(file.isFile && file.length() > 0L) { "模型文件不存在: $modelPath" }
 
+        if (ModelFormat.detect(file) == ModelFormat.TFLITE) {
+            val targets = listOf(InferenceBackend.MEDIATEK_NPU to MTK_TAG, InferenceBackend.CPU_XNNPACK to LITERT_CPU_TAG)
+            return targets.map { (backend, tag) ->
+                try {
+                    openLiteRt(file, npu = backend == InferenceBackend.MEDIATEK_NPU).use {
+                        measureSession(it, backend, tag)
+                    }
+                } catch (e: Exception) {
+                    BenchmarkEntry(backend, "失败", Float.MAX_VALUE, 0f, e.message ?: e.javaClass.simpleName)
+                } catch (e: LinkageError) {
+                    BenchmarkEntry(backend, "失败", Float.MAX_VALUE, 0f, e.message ?: e.javaClass.simpleName)
+                }
+            }.sortedBy { it.avgMs }
+        }
         val xnnThreads = (Runtime.getRuntime().availableProcessors() * 3 / 4).coerceIn(4, 6)
         val available = runCatching { OrtEnvironment.getAvailableProviders() }.getOrElse { emptySet() }
         val qnnDevices = ensureQnnDevices(env, nativeLibraryDir)
@@ -539,21 +590,7 @@ class OnnxDetector(
                 opts = builtOpts
                 val candidate = openModelSession(modelPath, builtOpts)
                 tempSession = candidate
-                // Opening already ran one validated frame. Use the same I/O path as live inference.
-                repeat(4) { candidate.run { _, _ -> Unit } }
-                val samples = LongArray(30) {
-                    val start = System.nanoTime()
-                    candidate.run { _, _ -> Unit }
-                    System.nanoTime() - start
-                }
-                samples.sort()
-                val avgMs = (samples.average() / 1_000_000.0).toFloat()
-                val fps = if (avgMs > 0f) 1000f / avgMs else 0f
-                return BenchmarkEntry(
-                    backend, tag, avgMs, fps,
-                    p50Ms = samples[(samples.size * 50 + 99) / 100 - 1] / 1_000_000f,
-                    p95Ms = samples[(samples.size * 95 + 99) / 100 - 1] / 1_000_000f,
-                )
+                return measureSession(candidate, backend, tag)
             } catch (t: Throwable) {
                 lastError = t.message ?: t.javaClass.simpleName
                 if (ep == CandidateEp.QNN_HTP_STRICT) {
@@ -573,6 +610,24 @@ class OnnxDetector(
             avgMs = Float.MAX_VALUE,
             fps = 0f,
             error = lastError ?: "初始化失败",
+        )
+    }
+
+    private fun measureSession(candidate: YoloSession, backend: InferenceBackend, tag: String): BenchmarkEntry {
+        // Opening already ran one validated frame. Use the same I/O path as live inference.
+        repeat(4) { candidate.run { _, _ -> Unit } }
+        val samples = LongArray(30) {
+            val start = System.nanoTime()
+            candidate.run { _, _ -> Unit }
+            System.nanoTime() - start
+        }
+        samples.sort()
+        val avgMs = (samples.average() / 1_000_000.0).toFloat()
+        val fps = if (avgMs > 0f) 1000f / avgMs else 0f
+        return BenchmarkEntry(
+            backend, tag, avgMs, fps,
+            p50Ms = samples[(samples.size * 50 + 99) / 100 - 1] / 1_000_000f,
+            p95Ms = samples[(samples.size * 95 + 99) / 100 - 1] / 1_000_000f,
         )
     }
 
@@ -817,10 +872,10 @@ class OnnxDetector(
         private val ort: OrtSession,
         inputName: String,
         private val outputName: String,
-        val width: Int,
-        val height: Int,
-    ) : AutoCloseable {
-        val input = allocateDirectFloatBuffer(3 * width * height)
+        override val width: Int,
+        override val height: Int,
+    ) : YoloSession {
+        override val input = allocateDirectFloatBuffer(3 * width * height)
         private val inputTensor = OnnxTensor.createTensor(env, input, longArrayOf(1, 3, height.toLong(), width.toLong()))
         private val inputs = mapOf(inputName to inputTensor)
         private val outputs = setOf(outputName)
@@ -866,7 +921,7 @@ class OnnxDetector(
             }
         }
 
-        inline fun <T> run(read: (FloatBuffer, Int) -> T): T {
+        override fun <T> run(read: (FloatBuffer, Int) -> T): T {
             val pinned = pinnedBuffer
             if (pinned != null) {
                 ort.run(inputs, pinnedOutputs).use { return read(pinned, pinnedAnchors) }

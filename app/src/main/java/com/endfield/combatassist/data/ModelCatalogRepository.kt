@@ -87,7 +87,7 @@ class ModelCatalogRepository(
             }
 
             val diskModels = modelsDir.listFiles { f ->
-                f.isFile && f.name.endsWith(".onnx", ignoreCase = true) && !f.name.endsWith(".tmp")
+                f.isFile && ModelFormat.acceptsName(f.name)
             } ?: emptyArray()
             var changed = byPath.size != store.entries.size
             for (file in diskModels) {
@@ -202,8 +202,10 @@ class ModelCatalogRepository(
                 val sha = staged.sha256
                 val known = manifestBySha[sha.lowercase()]
                 val resolvedName = known?.fileName
-                    ?: staged.extractedEntryName?.takeIf { it.endsWith(".onnx", ignoreCase = true) }
-                    ?: (displayName ?: staged.file.name)
+                    ?: listOfNotNull(staged.extractedEntryName, displayName).firstOrNull {
+                        it.endsWith(".${staged.file.extension}", ignoreCase = true)
+                    }
+                    ?: staged.file.name
                 val entry = InstalledModelEntry(
                     sha256 = sha,
                     fileName = resolvedName,
@@ -349,7 +351,7 @@ class ModelCatalogRepository(
                     )
                 }
 
-                val targetFile = File(dir, "autofightv13-$actualSha.onnx")
+                val targetFile = File(dir, "autofightv13-$actualSha.${ModelFormat.detect(tmpFile).extension}")
                 moveReplaceSafe(tmpFile, targetFile)
                 fsyncDir(dir)
 
@@ -503,7 +505,7 @@ class ModelCatalogRepository(
     }
 
     private fun formatFriendlyName(rawName: String, sha: String): String {
-        val stripped = rawName.removeSuffix(".onnx")
+        val stripped = rawName.substringBeforeLast('.', rawName)
         return if (stripped.startsWith("autofightv13-") && stripped.length > 40) {
             "autofightv13 · ${sha.take(8)}"
         } else {

@@ -45,6 +45,7 @@ import com.endfield.combatassist.ui.PreFlightIssue
 import com.endfield.combatassist.ui.theme.ControlShape
 import com.endfield.combatassist.ui.theme.OptionChip
 import com.endfield.combatassist.ui.theme.UiColors
+import com.endfield.combatassist.vision.MediaTekDevice
 import com.endfield.combatassist.vision.OnnxDetector
 
 @Composable
@@ -53,10 +54,12 @@ fun InferenceBackendGrid(
     qnnIncluded: Boolean = BuildConfig.QNN_INCLUDED,
     onSelect: (InferenceBackend) -> Unit,
 ) {
-    val items = if (qnnIncluded) {
-        InferenceBackend.entries
-    } else {
-        InferenceBackend.entries.filter { it != InferenceBackend.QNN_HTP && it != InferenceBackend.QNN_GPU }
+    val items = InferenceBackend.entries.filter { backend ->
+        when (backend) {
+            InferenceBackend.QNN_HTP, InferenceBackend.QNN_GPU -> qnnIncluded
+            InferenceBackend.MEDIATEK_NPU -> MediaTekDevice.isCandidate()
+            else -> true
+        }
     }
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Text(
@@ -223,6 +226,7 @@ fun ModelDownloadCardContent(
     progress: Float?,
     onSelectMirror: (DownloadMirror) -> Unit,
     onDownload: (RemoteModelEntry) -> Unit,
+    onPickLocalModel: () -> Unit,
     onCancel: () -> Unit,
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -298,13 +302,17 @@ fun ModelDownloadCardContent(
                     )
                 }
                 OutlinedButton(
-                    onClick = { onDownload(item) },
+                    onClick = { if (item.localImportOnly) onPickLocalModel() else onDownload(item) },
                     enabled = !busy,
                     shape = ControlShape,
                     border = BorderStroke(1.dp, if (isRec) UiColors.Accent else UiColors.BorderStrong),
                 ) {
                     Text(
-                        text = if (isDownloadingThis) "下载中" else "拉取",
+                        text = when {
+                            item.localImportOnly -> "导入"
+                            isDownloadingThis -> "下载中"
+                            else -> "拉取"
+                        },
                         color = if (isRec) UiColors.Accent else UiColors.TextPrimary,
                         fontSize = 11.sp,
                     )

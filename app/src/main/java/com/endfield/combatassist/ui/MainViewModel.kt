@@ -28,6 +28,7 @@ import com.endfield.combatassist.observability.UiErrorPresentation
 import com.endfield.combatassist.service.AssistRuntimeBus
 import com.endfield.combatassist.service.AssistRuntimeState
 import com.endfield.combatassist.service.CombatAssistService
+import com.endfield.combatassist.vision.MediaTekDevice
 import com.endfield.combatassist.vision.OnnxDetector
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -69,6 +70,7 @@ data class MainUiState(
     val manifestModels: List<RemoteModelEntry> = emptyList(),
     val selectedMirror: DownloadMirror = DownloadMirror.GHFAST,
     val isQualcommSoc: Boolean = false,
+    val isMediaTekSoc: Boolean = false,
     val qnnIncluded: Boolean = BuildConfig.QNN_INCLUDED,
     val runtime: AssistRuntimeState = AssistRuntimeState(),
     val privStatus: PrivilegeStatus = PrivilegeStatus(),
@@ -119,6 +121,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         MainUiState(
             manifestModels = modelRepo.loadManifest().models,
             isQualcommSoc = modelRepo.isQualcommDevice(),
+            isMediaTekSoc = MediaTekDevice.isCandidate(),
             qnnIncluded = BuildConfig.QNN_INCLUDED,
             hasOverlayPerm = Settings.canDrawOverlays(application),
         ),
@@ -497,7 +500,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 add(
                     PreFlightIssue(
                         title = "尚未准备视觉模型",
-                        detail = "请在「设置 → 模型与推理」一键在线拉取或导入本地 .onnx",
+                        detail = "请在「设置 → 模型与推理」一键在线拉取或导入本地 .onnx / .tflite",
                         action = ErrorFixAction.OPEN_MODEL_SETUP,
                     ),
                 )

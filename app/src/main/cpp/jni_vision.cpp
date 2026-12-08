@@ -49,12 +49,13 @@ Java_com_endfield_combatassist_vision_NativeVision_nativeRgbaToYoloTensor(
     jint height,
     jint rowStride,
     jint pixelStride,
-    jobject outNchwBuffer,
+    jobject outTensorBuffer,
     jint targetW,
     jint targetH,
     jboolean fillPadding,
     jfloatArray outLetterboxMeta,
-    jfloatArray maskNormRect
+    jfloatArray maskNormRect,
+    jboolean interleaved
 ) {
     auto writeErr = [&](float code) {
         if (outLetterboxMeta && env->GetArrayLength(outLetterboxMeta) >= 3) {
@@ -63,16 +64,16 @@ Java_com_endfield_combatassist_vision_NativeVision_nativeRgbaToYoloTensor(
         }
     };
 
-    if (!rgbaBuffer || !outNchwBuffer) {
+    if (!rgbaBuffer || !outTensorBuffer) {
         LOGW("nativeRgbaToYoloTensor: null jobject buffer");
         writeErr(-1.0f);
         return;
     }
 
     auto* src = static_cast<const uint8_t*>(env->GetDirectBufferAddress(rgbaBuffer));
-    auto* dst = static_cast<float*>(env->GetDirectBufferAddress(outNchwBuffer));
+    auto* dst = static_cast<float*>(env->GetDirectBufferAddress(outTensorBuffer));
     const jlong srcCap = env->GetDirectBufferCapacity(rgbaBuffer);
-    const jlong dstCap = env->GetDirectBufferCapacity(outNchwBuffer);
+    const jlong dstCap = env->GetDirectBufferCapacity(outTensorBuffer);
 
     if (!src || !dst) {
         LOGW("nativeRgbaToYoloTensor: null direct buffer src=%p dst=%p", src, dst);
@@ -120,70 +121,69 @@ Java_com_endfield_combatassist_vision_NativeVision_nativeRgbaToYoloTensor(
         std::fill_n(dst, static_cast<size_t>(requiredDstFloats), kPadVal);
     }
 
-    float* dstR = dst;
-    float* dstG = dst + static_cast<size_t>(planeSize);
-    float* dstB = dst + static_cast<size_t>(2LL * planeSize);
     const size_t strideBytes = static_cast<size_t>(rowStride);
     const size_t pxStride = static_cast<size_t>(pixelStride);
     const size_t targetWSize = static_cast<size_t>(targetW);
 
-    if (resizedW == width && resizedH == height) {
-        for (int y = 0; y < height; ++y) {
-            const uint8_t* __restrict__ srcRow = src + static_cast<size_t>(y) * strideBytes;
-            const size_t dstRowOffset = static_cast<size_t>(padTop + y) * targetWSize + static_cast<size_t>(padLeft);
-            float* __restrict__ rRow = dstR + dstRowOffset;
-            float* __restrict__ gRow = dstG + dstRowOffset;
-            float* __restrict__ bRow = dstB + dstRowOffset;
-            if (pxStride == 4) {
-                for (int x = 0; x < width; ++x) {
-                    const uint8_t* px = srcRow + static_cast<size_t>(x) * 4;
-                    rRow[x] = px[0] * kInv255;
-                    gRow[x] = px[1] * kInv255;
-                    bRow[x] = px[2] * kInv255;
-                }
-            } else {
-                for (int x = 0; x < width; ++x) {
-                    const uint8_t* px = srcRow + static_cast<size_t>(x) * pxStride;
-                    rRow[x] = px[0] * kInv255;
-                    gRow[x] = px[1] * kInv255;
-                    bRow[x] = px[2] * kInv255;
+    auto writeRgb = [&]<bool nhwc>() {
+        constexpr size_t step = nhwc ? 3 : 1;
+        const size_t channelStride = nhwc ? 1 : static_cast<size_t>(planeSize);
+        float* r = dst;
+        float* g = dst + channelStride;
+        float* b = dst + 2 * channelStride;
+        if (resizedW == width && resizedH == height) {
+            for (int y = 0; y < height; ++y) {
+                const uint8_t* __restrict__ srcRow = src + static_cast<size_t>(y) * strideBytes;
+                const size_t dstRowOffset = static_cast<size_t>(padTop + y) * targetWSize + static_cast<size_t>(padLeft);
+                auto copyRow = [&](size_t srcStep) {
+                    for (int x = 0; x < width; ++x) {
+                        const uint8_t* px = srcRow + static_cast<size_t>(x) * srcStep;
+                        const size_t idx = (dstRowOffset + x) * step;
+                        r[idx] = px[0] * kInv255;
+                        g[idx] = px[1] * kInv255;
+                        b[idx] = px[2] * kInv255;
+                    }
+                };
+                if (pxStride == 4) copyRow(4);
+                else copyRow(pxStride);
+            }
+        } else {
+            const float invScaleX = static_cast<float>(width) / resizedW;
+            const float invScaleY = static_cast<float>(height) / resizedH;
+            for (int dy = 0; dy < resizedH; ++dy) {
+                const float syF = std::clamp((dy + 0.5f) * invScaleY - 0.5f, 0.0f, static_cast<float>(height - 1));
+                const int sy0 = static_cast<int>(syF);
+                const int sy1 = std::min(sy0 + 1, height - 1);
+                const float fy = syF - sy0;
+                const uint8_t* row0 = src + static_cast<size_t>(sy0) * strideBytes;
+                const uint8_t* row1 = src + static_cast<size_t>(sy1) * strideBytes;
+                const size_t dstRowOffset = static_cast<size_t>(padTop + dy) * targetWSize + static_cast<size_t>(padLeft);
+                for (int dx = 0; dx < resizedW; ++dx) {
+                    const float sxF = std::clamp((dx + 0.5f) * invScaleX - 0.5f, 0.0f, static_cast<float>(width - 1));
+                    const int sx0 = static_cast<int>(sxF);
+                    const int sx1 = std::min(sx0 + 1, width - 1);
+                    const float fx = sxF - sx0;
+
+                    const uint8_t* p00 = row0 + static_cast<size_t>(sx0) * pxStride;
+                    const uint8_t* p01 = row0 + static_cast<size_t>(sx1) * pxStride;
+                    const uint8_t* p10 = row1 + static_cast<size_t>(sx0) * pxStride;
+                    const uint8_t* p11 = row1 + static_cast<size_t>(sx1) * pxStride;
+
+                    const float w00 = (1.0f - fx) * (1.0f - fy);
+                    const float w01 = fx * (1.0f - fy);
+                    const float w10 = (1.0f - fx) * fy;
+                    const float w11 = fx * fy;
+
+                    const size_t idx = dstRowOffset + static_cast<size_t>(dx);
+                    r[idx * step] = (p00[0] * w00 + p01[0] * w01 + p10[0] * w10 + p11[0] * w11) * kInv255;
+                    g[idx * step] = (p00[1] * w00 + p01[1] * w01 + p10[1] * w10 + p11[1] * w11) * kInv255;
+                    b[idx * step] = (p00[2] * w00 + p01[2] * w01 + p10[2] * w10 + p11[2] * w11) * kInv255;
                 }
             }
         }
-    } else {
-        const float invScaleX = static_cast<float>(width) / resizedW;
-        const float invScaleY = static_cast<float>(height) / resizedH;
-        for (int dy = 0; dy < resizedH; ++dy) {
-            const float syF = std::clamp((dy + 0.5f) * invScaleY - 0.5f, 0.0f, static_cast<float>(height - 1));
-            const int sy0 = static_cast<int>(syF);
-            const int sy1 = std::min(sy0 + 1, height - 1);
-            const float fy = syF - sy0;
-            const uint8_t* row0 = src + static_cast<size_t>(sy0) * strideBytes;
-            const uint8_t* row1 = src + static_cast<size_t>(sy1) * strideBytes;
-            const size_t dstRowOffset = static_cast<size_t>(padTop + dy) * targetWSize + static_cast<size_t>(padLeft);
-            for (int dx = 0; dx < resizedW; ++dx) {
-                const float sxF = std::clamp((dx + 0.5f) * invScaleX - 0.5f, 0.0f, static_cast<float>(width - 1));
-                const int sx0 = static_cast<int>(sxF);
-                const int sx1 = std::min(sx0 + 1, width - 1);
-                const float fx = sxF - sx0;
-
-                const uint8_t* p00 = row0 + static_cast<size_t>(sx0) * pxStride;
-                const uint8_t* p01 = row0 + static_cast<size_t>(sx1) * pxStride;
-                const uint8_t* p10 = row1 + static_cast<size_t>(sx0) * pxStride;
-                const uint8_t* p11 = row1 + static_cast<size_t>(sx1) * pxStride;
-
-                const float w00 = (1.0f - fx) * (1.0f - fy);
-                const float w01 = fx * (1.0f - fy);
-                const float w10 = (1.0f - fx) * fy;
-                const float w11 = fx * fy;
-
-                const size_t idx = dstRowOffset + static_cast<size_t>(dx);
-                dstR[idx] = (p00[0] * w00 + p01[0] * w01 + p10[0] * w10 + p11[0] * w11) * kInv255;
-                dstG[idx] = (p00[1] * w00 + p01[1] * w01 + p10[1] * w10 + p11[1] * w11) * kInv255;
-                dstB[idx] = (p00[2] * w00 + p01[2] * w01 + p10[2] * w10 + p11[2] * w11) * kInv255;
-            }
-        }
-    }
+    };
+    if (interleaved) writeRgb.operator()<true>();
+    else writeRgb.operator()<false>();
 
     // Mask out our own floating control / debug HUD overlays in normalized [0..1] screen coords
     // (accepting 4*k packed floats [nx1, ny1, nx2, ny2, ...]) with neutral letterbox gray (114/255)
@@ -219,9 +219,13 @@ Java_com_endfield_combatassist_vision_NativeVision_nativeRgbaToYoloTensor(
                 if (spanW > 0 && my2 > my1) {
                     for (int y = my1; y < my2; ++y) {
                         const size_t off = static_cast<size_t>(y) * targetWSize + static_cast<size_t>(mx1);
-                        std::fill_n(dstR + off, static_cast<size_t>(spanW), kPadVal);
-                        std::fill_n(dstG + off, static_cast<size_t>(spanW), kPadVal);
-                        std::fill_n(dstB + off, static_cast<size_t>(spanW), kPadVal);
+                        if (interleaved) {
+                            std::fill_n(dst + off * 3, static_cast<size_t>(spanW) * 3, kPadVal);
+                        } else {
+                            for (size_t c = 0; c < 3; ++c) {
+                                std::fill_n(dst + c * planeSize + off, static_cast<size_t>(spanW), kPadVal);
+                            }
+                        }
                     }
                 }
             }

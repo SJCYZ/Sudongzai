@@ -5,6 +5,19 @@
   "baseRawUrl": "https://raw.githubusercontent.com/neverclover/Sudongzai/main/models/",
   "models": [
     {
+      "id": "autofightv13_640x320_mtk_fp32",
+      "fileName": "autofightv13_640x320_mtk_fp32.tflite",
+      "displayName": "v13 · 640×320 天玑 LiteRT",
+      "variant": "TFLITE",
+      "localImportOnly": true,
+      "inputW": 640,
+      "inputH": 320,
+      "sizeBytes": 37860348,
+      "sha256": "fe7871cff025e6a7d2ef794172195440c01f0340bf8c8373b2acb6d524c754f8",
+      "recommendedBackends": ["MEDIATEK_NPU", "AUTO", "CPU_XNNPACK"],
+      "description": "请选择配套文件 autofightv13_640x320_mtk_fp32.tflite，用于天玑 NPU 或 LiteRT CPU。"
+    },
+    {
       "id": "autofightv13_640x320_qnn_w8a16",
       "fileName": "autofightv13_640x320_qnn_w8a16.onnx",
       "displayName": "v13 · 640×320 QNN W8A16（骁龙 NPU 推荐）",

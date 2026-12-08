@@ -19,6 +19,7 @@ android {
         applicationId = "com.endfield.combatassist"
         minSdk = 29
         targetSdk = 36
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         versionCode = 10
         versionName = "0.4.0"
 
@@ -29,6 +30,7 @@ android {
         externalNativeBuild {
             cmake {
                 arguments += listOf("-DANDROID_STL=c++_shared")
+                arguments += "-DSDZ_LITERT_VERSION=${libs.versions.litert.get()}"
                 cppFlags += listOf("-O2", "-std=c++20")
             }
         }
@@ -99,6 +101,24 @@ android {
         getByName("main") {
             jniLibs.directories.add(touchMixerOutDir.get().asFile.absolutePath)
         }
+    }
+}
+
+// A device-specific SDK build can supply the matching official NeuroPilot adapter locally.
+// Leaving the property unset always builds the ROM-adapter APK, including after a local SDK build.
+providers.gradleProperty("sudongzai.neuronAdapter").orNull?.let { path ->
+    val adapter = file(path)
+    require(adapter.isFile && adapter.name in setOf("libneuronusdk_adapter.mtk.so", "libneuronusdk_adapter.so")) {
+        "sudongzai.neuronAdapter must point to the official arm64 v8 or v9 NeuroPilot adapter .so"
+    }
+    val outputDir = layout.buildDirectory.dir("generated/neuronAdapterJniLibs")
+    val stageNeuronAdapter = tasks.register<Sync>("stageNeuronAdapter") {
+        from(adapter) { into("arm64-v8a") }
+        into(outputDir)
+    }
+    android.sourceSets.getByName("main").jniLibs.directories.add(outputDir.get().asFile.absolutePath)
+    tasks.matching { it.name.startsWith("merge") && it.name.endsWith("JniLibFolders") }.configureEach {
+        dependsOn(stageNeuronAdapter)
     }
 }
 
@@ -187,6 +207,11 @@ dependencies {
     implementation(libs.androidx.material.icons.extended)
     implementation(libs.androidx.datastore.preferences)
     implementation(libs.kotlinx.serialization.json)
+    implementation(libs.litert.runtime) {
+        // Models come from local storage. LiteRT's optional Play AI Delivery backend is unused.
+        exclude(group = "com.google.android.play", module = "ai-delivery")
+    }
+    implementation(libs.litert.mediatek)
     implementation(libs.onnxruntime.android)
     "qnnImplementation"(libs.onnxruntime.android.qnn)
     "qnnImplementation"(libs.qnn.runtime)
@@ -194,6 +219,8 @@ dependencies {
     implementation(libs.shizuku.provider)
     implementation(libs.libsu.core)
 
+    androidTestImplementation("androidx.test.ext:junit:1.3.0")
+    androidTestImplementation("androidx.test:runner:1.7.0")
     testImplementation(libs.junit)
     testImplementation(libs.kotlinx.coroutines.test)
     debugImplementation(libs.androidx.ui.tooling)

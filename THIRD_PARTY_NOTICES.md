@@ -38,6 +38,7 @@ All third-party dependencies below are resolved at build time via Gradle from Go
 
 | Component | Maven Artifact(s) | Version | License / Terms | Copyright Holder |
 | :--- | :--- | :--- | :--- | :--- |
+| **Google LiteRT and MediaTek NPU compiler/dispatch** | `com.google.ai.edge.litert:litert`, `com.google.ai.edge.litert:litert-npu-runtime-mediatek` | `2.3.0` | Apache-2.0 per Maven metadata. See the included notices for bundled components. | Google AI Edge / LiteRT contributors |
 | **ONNX Runtime for Android** | `com.microsoft.onnxruntime:onnxruntime-android` | `1.32.0` | MIT License | Microsoft Corporation |
 | **ONNX Runtime QNN Execution Provider** | `com.qualcomm.qti:onnxruntime-android-qnn` | `2.8.0` | Qualcomm® AI Engine Direct SDK Maven Terms *(resolved at build time)* | Qualcomm Technologies, Inc. |
 | **Qualcomm® AI Engine Direct (QNN) Runtime** | `com.qualcomm.qti:qnn-runtime` | `2.52.0` | Qualcomm® AI Engine Direct SDK Maven Terms *(resolved at build time)* | Qualcomm Technologies, Inc. |
@@ -110,3 +111,5 @@ The standalone desktop conversion script `tools/export_qnn_models.py` is license
    This repository distributes **zero** unpacked, extracted, or ripped official game textures, UI sprites, 3D models, fonts, or audio files. The project logo (`docs/assets/logo.svg`) is an independently drawn vector icon.
 4. **Technical Scope & Responsible Use**:
    Sudongzai operates strictly on system-level `MediaProjection` screen frames and Linux `uinput` / Shizuku input events; it never reads, modifies, injects into, or hooks the game client's memory, APK files, or network packets. Because third-party input automation may conflict with game Terms of Service, this project is published solely for on-device computer-vision research, Linux multi-touch input experimentation, and personal study. Users bear sole responsibility for adhering to applicable game Terms of Service.
+
+The MediaTek backend follows the LiteRT/Neuron integration described by [DreamFekk/YoloTouchHelp](https://github.com/DreamFekk/YoloTouchHelp). Its JNI bridge uses the official [LiteRT C API](https://github.com/google-ai-edge/LiteRT). The Neuron adapter is supplied by the device. The FP32 TFLite model derives from MaaEnd under AGPL-3.0. See the [model modification record](models/README.md).

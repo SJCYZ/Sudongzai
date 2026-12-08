@@ -132,7 +132,7 @@ object ErrorUiMapper {
 
             ErrorCode.MODEL_NOT_IMPORTED -> UiErrorPresentation(
                 title = "尚未准备视觉模型",
-                message = "请先在「设置 → 模型与推理」一键在线拉取模型，或从本地导入 .onnx / MaaEnd APK。",
+                message = "请先在「设置 → 模型与推理」一键在线拉取模型，或从本地导入 .onnx / .tflite / MaaEnd APK。",
                 code = code,
                 severity = severity,
                 primaryAction = ErrorFixAction.OPEN_MODEL_SETUP,

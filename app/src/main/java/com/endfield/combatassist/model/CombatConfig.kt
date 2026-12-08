@@ -16,6 +16,7 @@ enum class InferenceBackend(val label: String) {
     WEBGPU("WebGPU (Vulkan)"),
     NNAPI("NNAPI (FP16)"),
     CPU_XNNPACK("CPU (XNNPACK)"),
+    MEDIATEK_NPU("天玑 NPU (LiteRT)"),
 }
 
 enum class SkillMode(val label: String) {

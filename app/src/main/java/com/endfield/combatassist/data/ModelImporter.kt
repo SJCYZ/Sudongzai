@@ -16,7 +16,7 @@ import java.util.zip.ZipInputStream
  * and ZIP magic-byte sniffing + multi-variant ONNX archive support (H-V6).
  */
 object ModelImporter {
-    private const val ONNX_ENTRY_PREFIX = "autofightv13"
+    private const val MODEL_ENTRY_PREFIX = "autofightv13"
     private const val PI_ZIP_ENTRY = "assets/pi.zip"
     const val MAX_MODEL_BYTES: Long = 128L * 1024L * 1024L
     private const val MAX_ZIP_ENTRIES: Int = 4096
@@ -50,14 +50,15 @@ object ModelImporter {
                 val output = DigestOutputStream(fileOut, digest)
                 extractedName = extractModel(input, fileNameHint, output, maxBytes)
                 check(extractedName != null) {
-                    "未找到非空的 .onnx 视觉模型（支持 .onnx、ZIP 压缩包或 MaaEnd APK）"
+                    "未找到视觉模型（支持 .onnx、.tflite、ZIP 或 MaaEnd APK）"
                 }
                 output.flush()
                 fileOut.fd.sync()
             }
             validate(stagingFile)
             val hash = digest.digest().joinToString("") { "%02x".format(it) }
-            val installed = File(directory, "autofightv13-$hash.onnx")
+            val format = ModelFormat.detect(stagingFile)
+            val installed = File(directory, "autofightv13-$hash.${format.extension}")
             Files.move(
                 stagingFile.toPath(),
                 installed.toPath(),
@@ -122,7 +123,7 @@ object ModelImporter {
                     val norm = entry.name.replace('\\', '/')
                     val base = norm.substringAfterLast('/')
                     val lower = base.lowercase()
-                    if (lower.endsWith(".onnx") && (lower.startsWith(ONNX_ENTRY_PREFIX) || !allowNested)) {
+                    if (ModelFormat.acceptsName(lower) && (lower.startsWith(MODEL_ENTRY_PREFIX) || !allowNested)) {
                         val written = copyToWithLimit(zip, output, maxBytes)
                         if (written > 0L) return base
                     }

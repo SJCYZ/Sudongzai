@@ -11,6 +11,7 @@ enum class ModelVariant(val label: String) {
     FP16("FP16 半精度"),
     FP32("FP32 完整精度"),
     UNKNOWN("自定义变体"),
+    TFLITE("天玑 LiteRT"),
 }
 
 enum class DownloadMirror(val label: String, val prefix: String) {
@@ -31,6 +32,7 @@ data class RemoteModelEntry(
     val sha256: String = "",
     val recommendedBackends: List<String> = emptyList(),
     val description: String = "",
+    val localImportOnly: Boolean = false,
 )
 
 @Serializable
@@ -69,6 +71,7 @@ object ModelCatalogAdvisor {
     fun inferVariantFromName(fileName: String?): ModelVariant {
         val lower = fileName?.lowercase().orEmpty()
         return when {
+            lower.endsWith(".tflite") -> ModelVariant.TFLITE
             lower.contains("w8a16") || lower.contains("qnn") || lower.contains("int8") -> ModelVariant.QNN_W8A16
             lower.contains("fp16") -> ModelVariant.FP16
             lower.contains("fp32") || lower == "autofightv13.onnx" -> ModelVariant.FP32
@@ -99,9 +102,14 @@ object ModelCatalogAdvisor {
         isQualcommSoc: Boolean,
         qnnIncluded: Boolean,
         isTabletAspect: Boolean = false,
+        isMediaTekSoc: Boolean = false,
     ): RemoteModelEntry? {
         if (manifest.isEmpty()) return null
         val preferredH = if (isTabletAspect) 384 else 320
+        if (isMediaTekSoc) {
+            val liteRt = manifest.filter { it.variant == ModelVariant.TFLITE }
+            (liteRt.firstOrNull { it.inputH == preferredH } ?: liteRt.firstOrNull())?.let { return it }
+        }
         val wantQnn = isQualcommSoc && qnnIncluded
         return manifest.firstOrNull { entry ->
             entry.inputH == preferredH &&
@@ -125,6 +133,13 @@ object ModelCatalogAdvisor {
             )
         }
         return when {
+            backend == InferenceBackend.MEDIATEK_NPU && !model.filePath.endsWith(".tflite", ignoreCase = true) ->
+                AppError(ErrorCode.MODEL_BACKEND_MISMATCH, "ModelCatalog", "天玑 NPU 需要导入配套的 .tflite 检测模型。")
+
+            model.filePath.endsWith(".tflite", ignoreCase = true) &&
+                backend !in setOf(InferenceBackend.AUTO, InferenceBackend.MEDIATEK_NPU, InferenceBackend.CPU_XNNPACK) ->
+                AppError(ErrorCode.MODEL_BACKEND_MISMATCH, "ModelCatalog", "此 .tflite 模型支持天玑 NPU、自动或 CPU 后端。")
+
             backend == InferenceBackend.QNN_HTP && model.variant == ModelVariant.FP32 -> AppError(
                 code = ErrorCode.MODEL_BACKEND_MISMATCH,
                 module = "ModelCatalog",

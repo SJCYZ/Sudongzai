@@ -7,6 +7,7 @@ activityCompose = "1.13.0"
 composeBom = "2026.05.01"
 datastore = "1.2.1"
 kotlinxSerializationJson = "1.11.0"
+litert = "2.3.0"
 onnxruntime = "1.32.0"
 qnnEp = "2.8.0"
 qnnRuntime = "2.52.0"
@@ -16,6 +17,8 @@ junit = "4.13.2"
 coroutinesTest = "1.10.2"
 
 [libraries]
+litert-runtime = { module = "com.google.ai.edge.litert:litert", version.ref = "litert" }
+litert-mediatek = { module = "com.google.ai.edge.litert:litert-npu-runtime-mediatek", version.ref = "litert" }
 androidx-core-ktx = { group = "androidx.core", name = "core-ktx", version.ref = "coreKtx" }
 androidx-lifecycle-runtime-ktx = { group = "androidx.lifecycle", name = "lifecycle-runtime-ktx", version.ref = "lifecycle" }
 androidx-lifecycle-runtime-compose = { group = "androidx.lifecycle", name = "lifecycle-runtime-compose", version.ref = "lifecycle" }

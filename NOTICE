@@ -66,6 +66,11 @@ and Maven coordinates):
   dynamically from Maven Central at build time; not redistributed in this
   source repository.
 
+* Google LiteRT and LiteRT MediaTek NPU runtime 2.3.0
+  Copyright Google LLC and the LiteRT contributors. See the Apache-2.0
+  license and third-party notices in the official Maven packages.
+  The MediaTek TFLite model is a derivative of the MaaEnd model under AGPL-3.0.
+
 * Shizuku (`dev.rikka.shizuku:api`, `dev.rikka.shizuku:provider`)
   Copyright (C) RikkaApps — Licensed under the Apache License, Version 2.0.
 

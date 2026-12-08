@@ -106,6 +106,7 @@ fun SettingsScreen(
     val recommendedModel = ModelCatalogAdvisor.recommendEntry(
         manifest = state.manifestModels,
         isQualcommSoc = state.isQualcommSoc,
+        isMediaTekSoc = state.isMediaTekSoc,
         qnnIncluded = state.qnnIncluded,
         isTabletAspect = isTabletAspect,
     )
@@ -394,7 +395,7 @@ fun SettingsScreen(
                     title = "在线一键拉取官方模型",
                     expanded = downloadExpanded,
                     onToggle = { downloadExpanded = !downloadExpanded },
-                    summaryText = recommendedModel?.variant?.label ?: "5 个官方变体",
+                    summaryText = recommendedModel?.variant?.label ?: "${state.manifestModels.size} 个官方变体",
                 ) {
                     ModelDownloadCardContent(
                         manifestModels = state.manifestModels,
@@ -405,6 +406,7 @@ fun SettingsScreen(
                         progress = state.downloadProgress,
                         onSelectMirror = onSelectMirror,
                         onDownload = onDownloadModel,
+                        onPickLocalModel = onPickLocalModel,
                         onCancel = onCancelDownload,
                     )
                 }
@@ -416,7 +418,7 @@ fun SettingsScreen(
                     border = BorderStroke(1.dp, UiColors.Accent),
                     modifier = Modifier.fillMaxWidth(),
                 ) {
-                    Text("本地离线导入 (.onnx / MaaEnd APK / pi.zip)", color = UiColors.Accent, fontSize = 12.sp)
+                    Text("本地离线导入 (.onnx / .tflite / MaaEnd APK / pi.zip)", color = UiColors.Accent, fontSize = 12.sp)
                 }
 
                 HorizontalDivider(color = UiColors.Border)

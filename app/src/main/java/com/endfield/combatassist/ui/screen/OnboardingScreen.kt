@@ -78,6 +78,7 @@ fun OnboardingScreen(
     val recommendedModel = ModelCatalogAdvisor.recommendEntry(
         manifest = state.manifestModels,
         isQualcommSoc = state.isQualcommSoc,
+        isMediaTekSoc = state.isMediaTekSoc,
         qnnIncluded = state.qnnIncluded,
         isTabletAspect = isTabletAspect,
     )
@@ -293,7 +294,9 @@ fun OnboardingScreen(
                         title = "准备视觉检测模型",
                         rightText = if (state.modelReady) "已就绪" else "待拉取",
                     ) {
-                        val hwHint = if (state.isQualcommSoc && state.qnnIncluded) {
+                        val hwHint = if (state.isMediaTekSoc) {
+                            "天玑 NPU 使用配套的 .tflite 模型。可从下方本地导入，再在设置中测速。"
+                        } else if (state.isQualcommSoc && state.qnnIncluded) {
                             "检测到高通骁龙设备（${BuildConfig.RUNTIME_FLAVOR} 版）：已为你标星推荐 QNN W8A16 量化模型。"
                         } else {
                             "当前为通用/标准运行环境（${BuildConfig.RUNTIME_FLAVOR} 版）：已为你标星推荐 FP16 半精度模型。"
@@ -318,6 +321,7 @@ fun OnboardingScreen(
                             progress = state.downloadProgress,
                             onSelectMirror = onSelectMirror,
                             onDownload = onDownloadModel,
+                            onPickLocalModel = onPickLocalModel,
                             onCancel = onCancelDownload,
                         )
 
@@ -328,7 +332,7 @@ fun OnboardingScreen(
                             shape = ControlShape,
                             modifier = Modifier.fillMaxWidth(),
                         ) {
-                            Text("已有离线文件？从本地导入 (.onnx / MaaEnd APK)", fontSize = 12.sp)
+                            Text("已有离线文件？从本地导入 (.onnx / .tflite / MaaEnd APK)", fontSize = 12.sp)
                         }
                     }
                 }

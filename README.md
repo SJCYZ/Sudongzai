@@ -28,13 +28,13 @@
 2. **连携、蓄力打断与技能循环**：自动响应连携技；检测敌人蓄力时自动释放战技打断（支持预留 0~2 格打断技力）；支持 1~4 号位独立设置循环/单次/禁用与自动终结技；大招特写动画与菜单界面自动暂停点击防误触。
 3. **EndAxis 排轴与实时指示器**：兼容 [EndAxis (`www.end-axis.com`)](https://www.end-axis.com/) 排轴分享码，按帧序驱动干员技能轴；支持多配队排轴槽位保存/一键切换、1~4 号位泳道可视化时间轴详情以及可自由显隐的局内排轴实时悬浮指示器。
 4. **移动与视角零断触**：Root 模式下通过 `/dev/uinput` 独立分配物理触控槽位（Slot 0~9）与辅助点击槽位（Slot 10~15），左手推摇杆走位、右手滑视角时不会被辅助点击打断；附带连按 3 次音量下键强制释放触控与进程存活保护。免 Root 设备可切换至 Shizuku 注入模式，内置触控测试面板。
-5. **自由按键校准与多后端推理**：游戏内悬浮窗拖动对齐各按键位置，适配不同屏幕比例与刘海屏；支持高通 Hexagon NPU (QNN)、WebGPU、NNAPI 与 CPU XNNPACK 推理及离线模型转换脚本 [`tools/export_qnn_models.py`](./tools/export_qnn_models.py)。
+5. **自由按键校准与多后端推理**：游戏内悬浮窗拖动对齐各按键位置，适配不同屏幕比例与刘海屏；支持高通 Hexagon NPU (QNN)、天玑 NPU（LiteRT / NeuroPilot）、WebGPU、NNAPI 与 CPU XNNPACK 推理及离线模型转换脚本 [`tools/export_qnn_models.py`](./tools/export_qnn_models.py)。
 
 ## 工作流程
 
 ```mermaid
 flowchart LR
-    Capture["屏幕采集 (MediaProjection / JNI)"] --> Infer["模型推理 (QNN / WebGPU / NNAPI / XNNPACK)"]
+    Capture["屏幕采集 (MediaProjection / JNI)"] --> Infer["模型推理 (QNN / LiteRT / WebGPU / NNAPI / XNNPACK)"]
     Infer --> Engine["状态分析与动作决策 (闪避 / 连携 / 打断 / 排轴)"]
     Engine --> Input["触控混流与悬浮校准 (Root uinput / Shizuku)"]
 ```
@@ -50,19 +50,37 @@ flowchart LR
    - **免 Root 主力模式（推荐）**：启动并授权 Shizuku，可在应用内一键执行 `appops` 免录屏弹窗授权。
    - **零调试兜底模式**：开启「速冻仔」无障碍触控服务（适合模拟器/平板轻度体验）。
    - **Root 进阶增强（可选）**：已 Root 设备可在设置页展开启用内核级 `/dev/uinput` 零断触混流；运行期间 1.5 秒内连按 3 次音量下键可随时急停并释放物理触控（急停后不会自动重连）。
-3. **隐私与联网说明**：应用零遥测、零后台上报；`INTERNET` 权限仅用于用户主动在应用内拉取官方开源模型清单 [`models/models.manifest.json`](./models/models.manifest.json) 中的 `.onnx` 文件（附强制 SHA-256 校验）。
+3. **隐私与联网说明**：应用零遥测、零后台上报；`INTERNET` 权限仅用于用户主动在应用内拉取官方开源模型清单 [`models/models.manifest.json`](./models/models.manifest.json) 中的模型文件（附强制 SHA-256 校验）。
 
 ### 2. 导入检测模型
 
-本仓库已在 [`models/`](./models/) 目录随库提供基于上游 **[MaaEnd](https://github.com/MaaEnd/MaaEnd)** 原版模型（`GNU AGPL-3.0`）整理的原版与移动端加速版 `.onnx` 模型（完整版权归属、修改记录与校验和见 [`models/README.md`](./models/README.md)）：
+本仓库已在 [`models/`](./models/) 目录随库提供基于上游 **[MaaEnd](https://github.com/MaaEnd/MaaEnd)** 原版模型（`GNU AGPL-3.0`）整理的原版及移动端衍生模型（`.onnx`、`.tflite`）（完整版权归属、修改记录与校验和见 [`models/README.md`](./models/README.md)）：
 
 - **直接下载本仓库 `models/` 中的模型**：
   - 骁龙手机推荐：`models/autofightv13_640x320_qnn_w8a16.onnx`（9.4 MB）
   - 骁龙平板 / 折叠屏推荐：`models/autofightv13_640x384_qnn_w8a16.onnx`（9.4 MB）
-  - 天玑 / Exynos / Tensor 机型推荐：`models/autofightv13_640x320_fp16.onnx`（18.1 MB）
+  - 天玑 NPU 请选择 `models/autofightv13_640x320_mtk_fp32.tflite`（36.1 MiB），保存到设备后点击对应条目的「导入」。
+  - 天玑 / Exynos / Tensor 使用 WebGPU 或 NNAPI 时，可选 `models/autofightv13_640x320_fp16.onnx`（18.1 MB）。
   - 原始上游基准：`models/autofightv13.onnx`（36.2 MB，未修改的 MaaEnd 原版）
 - **从 MaaEnd APK 直接提取**：也可在应用控制台点击模型导入，直接选取从 [MaaEnd Releases](https://github.com/MaaEnd/MaaEnd/releases) 下载的 `MaaEnd-*.apk`（应用会自动流式提取其中的 `autofightv13.onnx`）。
 - **自行本地转换**：运行下方 `tools/export_qnn_models.py` 即可基于 `models/autofightv13.onnx` 本地复现全部静态 FP16 / QNN W8A16 衍生模型。
+
+### 天玑 NPU 检测与测速
+
+在 Android 12 及以上天玑设备上，进入「设置 → 模型与推理 → 本地离线导入」，选择 `models/autofightv13_640x320_mtk_fp32.tflite`，然后选择「天玑 NPU (LiteRT)」。应用使用包内的 LiteRT 编译插件和 Dispatch 调用系统公开的 Neuron 适配库。ROM 需要向普通应用开放兼容的适配库。
+
+如 ROM 没有向应用提供适配库，可以使用与目标芯片匹配的官方 NeuroPilot SDK 单独构建。将 Gradle 属性 `-Psudongzai.neuronAdapter=/absolute/path/libneuronusdk_adapter.mtk.so`（v8）或 `-Psudongzai.neuronAdapter=/absolute/path/libneuronusdk_adapter.so`（v9）加入构建命令。默认 APK 使用 ROM 中的适配库。
+
+在后端测速中，`MediaTek-NPU (LiteRT)` 表示整图通过非 CPU 加速检查且预热返回有限检测值。此项失败时可查看原因。同一模型的 CPU 对照行标为 `LiteRT-CPU`。测速分别预热并连续测量 30 次，显示推理耗时。在自动模式下，NPU 初始化失败会记录原因并尝试 LiteRT CPU。
+
+在电脑上验证实机时，构建并安装 `standardDebug` 的 fieldtest 应用与 androidTest APK，再运行：
+
+```bash
+./gradlew -Pfieldtest=true :app:installStandardDebug :app:installStandardDebugAndroidTest
+python tools/test_mediatek_device.py models/autofightv13_640x320_mtk_fp32.tflite
+```
+
+该测试比较同一输入在 LiteRT CPU 和天玑 NPU 的原始检测输出，检查屏幕帧预处理、检测框解码及双方耗时。多设备可传 `--serial`。
 
 ### 3. 触控验证与按键校准
 
@@ -88,7 +106,8 @@ python tools/export_qnn_models.py --input autofightv13.onnx --outdir dist \
 
 选型参考：
 - **高通骁龙机型（Hexagon V68~V85）**：优先导入 `autofightv13_640x320_qnn_w8a16.onnx`（尤其在骁龙 7+ Gen 2 等 VTCM 容量较小的平台上更易整图运行于 NPU）或 `autofightv13_640x320_fp16.onnx`，推理后端选择 `Hexagon NPU (QNN)` 或自动择优。
-- **天玑 / Exynos / Tensor 机型**：导入 `autofightv13_640x320_fp16.onnx`，推理后端选择 `WebGPU` 或 `NNAPI`。
+- **天玑 NPU** 使用 `autofightv13_640x320_mtk_fp32.tflite`，后端选择「天玑 NPU (LiteRT)」。同一模型支持 LiteRT CPU 对照。
+- **WebGPU 或 NNAPI** 可使用 `autofightv13_640x320_fp16.onnx`，适用于天玑 / Exynos / Tensor 机型。
 - **平板与折叠屏展开态**：可选用 `640x384` 对应模型以保留更多纵向画面信息。
 
 ## 从源码构建

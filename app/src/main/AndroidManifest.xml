@@ -21,6 +21,11 @@
         android:supportsRtl="true"
         android:theme="@style/Theme.EndfieldCombatAssist">
 
+        <!-- Additional SONAMEs probed by LiteRT when exported by the device firmware.
+             The MediaTek AAR declares the v8, v9, MGVI and utility libraries. -->
+        <uses-native-library android:name="libneuron_adapter.so" android:required="false" />
+        <uses-native-library android:name="libneuronusdk_adapter.so" android:required="false" />
+        <uses-native-library android:name="libneuronusdk_adapter.10.mtk.so" android:required="false" />
         <uses-native-library android:name="libcdsprpc.so" android:required="false" />
         <uses-native-library android:name="libadsprpc.so" android:required="false" />
         <uses-native-library android:name="libsdsprpc.so" android:required="false" />

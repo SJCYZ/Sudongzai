@@ -14,12 +14,13 @@ object NativeVision {
         height: Int,
         rowStride: Int,
         pixelStride: Int,
-        outNchwBuffer: FloatBuffer,
+        outTensorBuffer: FloatBuffer,
         targetW: Int,
         targetH: Int,
         fillPadding: Boolean,
         outLetterboxMeta: FloatArray,
         maskNormRect: FloatArray? = null,
+        interleaved: Boolean = false,
     )
 
     external fun nativeDecodeYolo11(

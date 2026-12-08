@@ -17,6 +17,21 @@ class ModelImporterTest {
     val tmp = TemporaryFolder()
 
     @Test
+    fun `TFLite import uses payload format across SAF and ZIP and cleans up rejected models`() {
+        val bytes = byteArrayOf(8, 0, 0, 0) + "TFL3fixture".toByteArray()
+        val fromSaf = ModelImporter.stageModel(bytes.inputStream(), null, tmp.root) {
+            assertEquals(ModelFormat.TFLITE, ModelFormat.detect(it))
+        }
+        val zipped = archive("models/autofightv13_mtk.tflite" to bytes)
+        assertEquals(fromSaf, ModelImporter.stageModel(zipped.inputStream(), "model.zip", tmp.root) {})
+        assertEquals("tflite", fromSaf.extension)
+        assertThrows(IllegalStateException::class.java) {
+            ModelImporter.stageModel(bytes.inputStream(), null, tmp.root) { error("unsupported tensors") }
+        }
+        assertEquals(listOf(fromSaf), tmp.root.listFiles()!!.toList())
+    }
+
+    @Test
     fun `same model gets one identity from nested APK and direct import`() {
         val modelBytes = "FAKE_ONNX_PAYLOAD_12345".toByteArray()
         val piZip = archive("resource/model/detect/AutoFight/autofightv13.onnx" to modelBytes)
